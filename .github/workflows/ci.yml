@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.14"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dev tools
+        run: python -m pip install --upgrade pytest ruff pyyaml
+
+      - name: Lint with Ruff
+        run: ruff check .
+
+      - name: Check Rule 17 (no compiled binaries or bytecode committed)
+        run: |
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          bad = []
+          for p in Path(".").rglob("*"):
+              if ".git" in p.parts or not p.is_file():
+                  continue
+              if p.suffix.lower() in {".pyc", ".pyo", ".so", ".dll", ".exe", ".wasm", ".zip", ".tar", ".gz", ".whl"}:
+                  bad.append(f"forbidden extension: {p}")
+                  continue
+              head = p.read_bytes()[:8]
+              if head.startswith((b"\x7fELF", b"MZ", b"\x00asm", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")):
+                  bad.append(f"binary magic header: {p}")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Rule 17 payload check passed.")
+          PY
+
+      - name: Run unit tests
+        run: pytest -v
+
+  hermes-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate Hermes plugin contract
+        uses: NousResearch/hermes-agent/.github/actions/plugin-validate@main
+        with:
+          plugin-path: "."

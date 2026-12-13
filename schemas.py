@@ -1,0 +1,123 @@
+"""OpenAI-compatible JSON schemas for all regex-guard tools."""
+
+from __future__ import annotations
+
+from typing import Any
+
+REGEX_GUARD_AUDIT_SCHEMA: dict[str, Any] = {
+    "name": "regex_guard_audit",
+    "description": (
+        "Audit a regular expression for ReDoS catastrophic backtracking hazards, nested quantifiers, "
+        "overlapping alternations, adjacent unbounded quantifiers, quantified backreferences, and "
+        "structural hygiene. Returns a 0-100 risk_score, risk_level, estimated_complexity, and findings."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "The regular expression pattern to audit.",
+            },
+            "flags": {
+                "type": "string",
+                "description": "Optional regex flags string containing any of i, m, s, x, a.",
+                "default": "",
+            },
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+}
+
+REGEX_GUARD_EXPLAIN_SCHEMA: dict[str, Any] = {
+    "name": "regex_guard_explain",
+    "description": (
+        "Parse a regular expression into a structured AST token breakdown, capture group table, "
+        "and cross-dialect compatibility report (Python re, JavaScript RegExp, PCRE, and RE2/Rust)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "The regular expression pattern to explain.",
+            },
+            "flags": {
+                "type": "string",
+                "description": "Optional regex flags string containing any of i, m, s, x, a.",
+                "default": "",
+            },
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+}
+
+REGEX_GUARD_TEST_SCHEMA: dict[str, Any] = {
+    "name": "regex_guard_test",
+    "description": (
+        "Safely test a regular expression against positive, negative, or unlabeled sample strings "
+        "(up to 50 samples, 16 KiB per sample). Automatically refuses patterns with ReDoS risk_score >= 70."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "The regular expression pattern to test.",
+            },
+            "positive_samples": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Sample strings expected to match the pattern.",
+            },
+            "negative_samples": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Sample strings expected NOT to match the pattern.",
+            },
+            "samples": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Unlabeled sample strings to inspect matches and spans without assertions.",
+            },
+            "flags": {
+                "type": "string",
+                "description": "Optional regex flags string containing any of i, m, s, x, a.",
+                "default": "",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["search", "match", "fullmatch", "findall"],
+                "description": "Matching mode to execute on each sample (default: search).",
+                "default": "search",
+            },
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+}
+
+REGEX_GUARD_REWRITE_SCHEMA: dict[str, Any] = {
+    "name": "regex_guard_rewrite",
+    "description": (
+        "Generate concrete linear-time rewrite suggestions for high-risk or backtracking-prone "
+        "regular expressions, including before/after ReDoS risk scores and complexity ratings."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "The regular expression pattern to rewrite safely.",
+            },
+            "flags": {
+                "type": "string",
+                "description": "Optional regex flags string containing any of i, m, s, x, a.",
+                "default": "",
+            },
+        },
+        "required": ["pattern"],
+        "additionalProperties": False,
+    },
+}

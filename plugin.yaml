@@ -1,0 +1,41 @@
+name: regex-guard
+version: "1.0.0"
+manifest_version: 2
+api_version: 1
+description: "Zero-dependency regex AST structural analyzer, ReDoS catastrophic backtracking detector, safe bounded tester, linear-time rewrite advisor, and pre-tool search guard for Hermes Agent."
+author: "1nc0gn30 (Zoth Studio)"
+license: MIT
+homepage: https://github.com/1nc0gn30/hermes-regex-guard
+tags:
+  - regex
+  - security
+  - redos
+  - static-analysis
+  - guardrail
+requires_hermes: ">=0.21.5"
+requires_env: []
+provides_tools:
+  - regex_guard_audit
+  - regex_guard_explain
+  - regex_guard_test
+  - regex_guard_rewrite
+provides_hooks:
+  - pre_tool_call
+config_schema:
+  guard_mode:
+    type: str
+    default: audit
+    choices:
+      - "off"
+      - audit
+      - approve
+      - block
+    description: "Pre-tool hook enforcement mode for search tool regex arguments (off, audit, approve, or block)."
+  risk_threshold:
+    type: int
+    default: 80
+    description: "Minimum ReDoS risk score (1-100) that triggers audit logging, approval escalation, or blocking."
+  max_pattern_len:
+    type: int
+    default: 2000
+    description: "Maximum regex pattern length in characters accepted for analysis and testing."
