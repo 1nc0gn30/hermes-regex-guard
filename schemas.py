@@ -9,7 +9,8 @@ REGEX_GUARD_AUDIT_SCHEMA: dict[str, Any] = {
     "description": (
         "Audit a regular expression for ReDoS catastrophic backtracking hazards, nested quantifiers, "
         "overlapping alternations, adjacent unbounded quantifiers, quantified backreferences, and "
-        "structural hygiene. Returns a 0-100 risk_score, risk_level, estimated_complexity, and findings."
+        "structural hygiene. Returns a 0-100 risk_score, risk_level, estimated_complexity, static "
+        "attack_shape explanation, optional dialect-specific guidance, and findings."
     ),
     "parameters": {
         "type": "object",
@@ -22,6 +23,14 @@ REGEX_GUARD_AUDIT_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "Optional regex flags string containing any of i, m, s, x, a.",
                 "default": "",
+            },
+            "dialect": {
+                "type": "string",
+                "enum": ["python", "javascript", "pcre", "re2"],
+                "description": (
+                    "Optional target regex engine dialect ('python', 'javascript', 'pcre', or 're2') "
+                    "to tailor engine-specific backtracking and compatibility notes."
+                ),
             },
         },
         "required": ["pattern"],

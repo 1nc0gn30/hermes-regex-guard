@@ -113,8 +113,25 @@ class RegexParseError(ValueError):
         self.code = code
 
 
+VALID_DIALECTS: tuple[str, ...] = ("python", "javascript", "pcre", "re2")
+
+_BACKTRACKING_FINDING_CODES: frozenset[str] = frozenset(
+    {
+        "NESTED_QUANTIFIER",
+        "OVERLAPPING_ALTERNATION",
+        "ADJACENT_AMBIGUOUS_QUANTIFIERS",
+        "QUANTIFIED_BACKREFERENCE",
+        "MULTIPLE_UNBOUNDED_WILDCARDS",
+    }
+)
+
+
 class InvalidFlagsError(ValueError):
     """Raised when an unsupported regex flag character is provided."""
+
+
+class InvalidDialectError(ValueError):
+    """Raised when an unsupported regex engine dialect is provided."""
 
 
 @dataclass(frozen=True)
@@ -1480,18 +1497,636 @@ def _check_python_compile(pattern: str, flag_mask: int) -> tuple[bool, str | Non
         return False, str(err)
 
 
+def _normalize_dialect(dialect: str | None) -> str:
+    """Validate and normalize optional target dialect name (defaults to ``'python'``)."""
+    if dialect is None:
+        return "python"
+    if not isinstance(dialect, str):
+        raise InvalidDialectError(
+            "Parameter 'dialect' must be one of: python, javascript, pcre, re2."
+        )
+    norm = dialect.strip().lower()
+    if not norm:
+        return "python"
+    if norm not in VALID_DIALECTS:
+        raise InvalidDialectError(
+            f"Unsupported regex dialect {dialect!r}; allowed dialects are python, javascript, pcre, re2."
+        )
+    return norm
+
+
+def _sample_char_from_charset(cs: CharSet) -> str:
+    """Pick a deterministic, readable sample character matched by ``cs`` (purely static)."""
+    for ch in ("a", "0", "_", " ", "x", "-", "A", "1", "b"):
+        if (cs.ascii_mask >> ord(ch)) & 1:
+            return ch
+    for code in list(range(33, 127)) + [32, 9, 10]:
+        if (cs.ascii_mask >> code) & 1:
+            return chr(code)
+    for code in range(128):
+        if (cs.ascii_mask >> code) & 1:
+            return chr(code) if 32 <= code < 127 else f"\\x{code:02x}"
+    if cs.non_ascii:
+        return "α"
+    return "a"
+
+
+def _sample_nonmatching_char(cs: CharSet) -> str:
+    """Pick a deterministic character NOT matched by ``cs`` to act as a failing suffix."""
+    inv = cs.inverted()
+    for ch in ("!", "#", "@", "~", "%", "$", "?", "0", "a", "\n"):
+        if (inv.ascii_mask >> ord(ch)) & 1:
+            return ch
+    if not inv.is_empty():
+        return _sample_char_from_charset(inv)
+    return ""
+
+
+def _sample_string_for_node(
+    node: ASTNode,
+    *,
+    dotall: bool = False,
+    ignorecase: bool = False,
+    prefer_nonempty: bool = False,
+    max_len: int = 32,
+    _depth: int = 0,
+) -> str:
+    """Synthesize a short static string matching ``node`` purely from its AST."""
+    if _depth > 32 or max_len <= 0 or _is_zero_width(node):
+        return ""
+    if isinstance(node, Literal):
+        return node.value[:max_len]
+    if isinstance(node, Dot):
+        return "a"
+    if isinstance(node, CharClass):
+        return _sample_char_from_charset(node.charset)
+    if isinstance(node, Escape):
+        if node.kind == "backref":
+            return ""
+        return _sample_char_from_charset(_atom_charset(node, dotall=dotall, ignorecase=ignorecase))
+    if isinstance(node, Quantifier):
+        if node.max_repeat == 0:
+            return ""
+        reps = max(1, min(node.min_repeat, 4)) if prefer_nonempty else min(node.min_repeat, 4)
+        if reps <= 0:
+            return ""
+        unit = _sample_string_for_node(
+            node.child,
+            dotall=dotall,
+            ignorecase=ignorecase,
+            prefer_nonempty=prefer_nonempty,
+            max_len=max_len,
+            _depth=_depth + 1,
+        )
+        return (unit * reps)[:max_len]
+    if isinstance(node, Group):
+        d, i = dotall, ignorecase
+        if node.kind == "inline_flags":
+            d, i, _ = _apply_inline_flag_delta(node.flags, dotall=d, ignorecase=i, verbose=False)
+        return _sample_string_for_node(
+            node.body,
+            dotall=d,
+            ignorecase=i,
+            prefer_nonempty=prefer_nonempty,
+            max_len=max_len,
+            _depth=_depth + 1,
+        )
+    if isinstance(node, Alternation):
+        if prefer_nonempty:
+            for branch in node.branches:
+                cand = _sample_string_for_node(
+                    branch,
+                    dotall=dotall,
+                    ignorecase=ignorecase,
+                    prefer_nonempty=True,
+                    max_len=max_len,
+                    _depth=_depth + 1,
+                )
+                if cand:
+                    return cand
+        if node.branches:
+            return _sample_string_for_node(
+                node.branches[0],
+                dotall=dotall,
+                ignorecase=ignorecase,
+                prefer_nonempty=prefer_nonempty,
+                max_len=max_len,
+                _depth=_depth + 1,
+            )
+        return ""
+    if isinstance(node, SequenceNode):
+        parts: list[str] = []
+        total = 0
+        d, i = dotall, ignorecase
+        for item in node.items:
+            if isinstance(item, InlineFlags):
+                d, i, _ = _apply_inline_flag_delta(item.flags, dotall=d, ignorecase=i, verbose=False)
+                continue
+            if _is_zero_width(item):
+                continue
+            piece = _sample_string_for_node(
+                item,
+                dotall=d,
+                ignorecase=i,
+                prefer_nonempty=prefer_nonempty,
+                max_len=max_len - total,
+                _depth=_depth + 1,
+            )
+            if piece:
+                parts.append(piece)
+                total += len(piece)
+                if total >= max_len:
+                    break
+        return "".join(parts)[:max_len]
+    return ""
+
+
+def _synthesize_attack_shape(
+    parsed: ParsedRegex,
+    finding_records: list[tuple[dict[str, Any], ASTNode | None, bool, bool]],
+    *,
+    init_dotall: bool,
+    init_ignorecase: bool,
+) -> dict[str, Any] | None:
+    """Derive a static, non-hanging ``attack_shape`` explanation purely from AST findings.
+
+    Returns ``None`` when the pattern is safe or only has O(n) hygiene warnings.
+    Never executes the regex.
+    """
+    candidates = [
+        rec for rec in finding_records if _complexity_rank(rec[0]["complexity"]) >= 1
+    ]
+    if not candidates:
+        return None
+
+    candidates.sort(
+        key=lambda rec: (rec[0]["weight"], _complexity_rank(rec[0]["complexity"])),
+        reverse=True,
+    )
+    finding, target_node, f_dotall, f_ignorecase = candidates[0]
+    code = str(finding["code"])
+    complexity = str(finding["complexity"])
+    excerpt = str(finding["excerpt"])
+
+    # 1. Static prefix: minimal string satisfying top-level items preceding target_node
+    prefix = ""
+    if isinstance(parsed.root, SequenceNode) and target_node is not None:
+        prefix_parts: list[str] = []
+        d, i = init_dotall, init_ignorecase
+        for item in parsed.root.items:
+            if isinstance(item, InlineFlags):
+                d, i, _ = _apply_inline_flag_delta(item.flags, dotall=d, ignorecase=i, verbose=False)
+                continue
+            if item.end <= target_node.start:
+                prefix_parts.append(
+                    _sample_string_for_node(item, dotall=d, ignorecase=i, prefer_nonempty=False, max_len=24)
+                )
+        prefix = "".join(prefix_parts)[:24]
+
+    # 2. Static pump: character or short substring that drives backtracking partitions
+    pump = ""
+    if target_node is not None:
+        if code == "NESTED_QUANTIFIER" and isinstance(target_node, Quantifier):
+            inner_quants = [
+                q
+                for q in _collect_inner_quantifiers(target_node.child)
+                if not q.possessive and (_is_unbounded(q) or _is_variable_repeat(q))
+            ]
+            if inner_quants:
+                pump = _sample_string_for_node(
+                    inner_quants[0].child,
+                    dotall=f_dotall,
+                    ignorecase=f_ignorecase,
+                    prefer_nonempty=True,
+                    max_len=16,
+                )
+            if not pump:
+                pump = _sample_string_for_node(
+                    target_node.child,
+                    dotall=f_dotall,
+                    ignorecase=f_ignorecase,
+                    prefer_nonempty=True,
+                    max_len=16,
+                )
+        elif code == "OVERLAPPING_ALTERNATION" and isinstance(target_node, Quantifier):
+            alt_node: ASTNode = target_node.child
+            a_d, a_i = f_dotall, f_ignorecase
+            while isinstance(alt_node, Group) and alt_node.kind in (
+                "capturing",
+                "non_capturing",
+                "named",
+                "named_pcre",
+                "inline_flags",
+            ):
+                if alt_node.kind == "inline_flags":
+                    a_d, a_i, _ = _apply_inline_flag_delta(
+                        alt_node.flags, dotall=a_d, ignorecase=a_i, verbose=False
+                    )
+                alt_node = alt_node.body
+            if isinstance(alt_node, Alternation):
+                branches = alt_node.branches
+                for idx_a in range(len(branches)):
+                    for idx_b in range(idx_a + 1, len(branches)):
+                        if _branches_overlap_in_loop(
+                            branches[idx_a], branches[idx_b], dotall=a_d, ignorecase=a_i
+                        ):
+                            lit1 = _extract_pure_literal(branches[idx_a])
+                            lit2 = _extract_pure_literal(branches[idx_b])
+                            if lit1 and lit2:
+                                pump = lit1 if len(lit1) <= len(lit2) else lit2
+                            else:
+                                cs1 = first_charset(branches[idx_a], dotall=a_d, ignorecase=a_i)
+                                cs2 = first_charset(branches[idx_b], dotall=a_d, ignorecase=a_i)
+                                overlap = CharSet(
+                                    cs1.ascii_mask & cs2.ascii_mask,
+                                    cs1.non_ascii and cs2.non_ascii,
+                                )
+                                pump = _sample_char_from_charset(
+                                    overlap if not overlap.is_empty() else cs1
+                                )
+                            break
+                    if pump:
+                        break
+        elif code == "ADJACENT_AMBIGUOUS_QUANTIFIERS" and isinstance(target_node, SequenceNode) and len(target_node.items) >= 2:
+            cs1 = last_charset(target_node.items[0], dotall=f_dotall, ignorecase=f_ignorecase)
+            cs2 = first_charset(target_node.items[1], dotall=f_dotall, ignorecase=f_ignorecase)
+            overlap = CharSet(cs1.ascii_mask & cs2.ascii_mask, cs1.non_ascii and cs2.non_ascii)
+            pump = _sample_char_from_charset(overlap if not overlap.is_empty() else cs1)
+        elif code == "QUANTIFIED_BACKREFERENCE" and isinstance(target_node, Quantifier):
+            refs = _node_contains_backref(target_node.child)
+            if refs:
+                ref = refs[0]
+                grp_idx = (
+                    parsed.named_groups.get(ref.target_group)
+                    if isinstance(ref.target_group, str)
+                    else ref.target_group
+                )
+                grp_node = parsed.group_nodes.get(grp_idx) if grp_idx is not None else None
+                if grp_node is not None:
+                    pump = _sample_string_for_node(
+                        grp_node.body,
+                        dotall=f_dotall,
+                        ignorecase=f_ignorecase,
+                        prefer_nonempty=True,
+                        max_len=16,
+                    )
+        elif code == "MULTIPLE_UNBOUNDED_WILDCARDS" and isinstance(target_node, SequenceNode):
+            wc_positions = [
+                idx for idx, item in enumerate(target_node.items) if _is_wildcard_quantifier(item)
+            ]
+            if len(wc_positions) >= 2:
+                between = target_node.items[wc_positions[0] + 1 : wc_positions[1]]
+                between_sample = "".join(
+                    _sample_string_for_node(
+                        item, dotall=f_dotall, ignorecase=f_ignorecase, prefer_nonempty=True, max_len=16
+                    )
+                    for item in between
+                    if not _is_zero_width(item)
+                )
+                pump = between_sample[:16]
+        elif code == "EXCESSIVE_QUANTIFIER" and isinstance(target_node, Quantifier):
+            pump = _sample_string_for_node(
+                target_node.child,
+                dotall=f_dotall,
+                ignorecase=f_ignorecase,
+                prefer_nonempty=True,
+                max_len=16,
+            )
+
+        if not pump:
+            pump = _sample_char_from_charset(
+                all_charset(target_node, dotall=f_dotall, ignorecase=f_ignorecase)
+            )
+    else:
+        pump = "a"
+
+    # 3. Static failing suffix: terminator that prevents final match and triggers backtracking
+    suffix = "!"
+    if target_node is not None:
+        tail_mandatory_cs: CharSet | None = None
+        if isinstance(parsed.root, SequenceNode):
+            d, i = init_dotall, init_ignorecase
+            for item in parsed.root.items:
+                if isinstance(item, InlineFlags):
+                    d, i, _ = _apply_inline_flag_delta(item.flags, dotall=d, ignorecase=i, verbose=False)
+                    continue
+                if item.start >= target_node.end and not _is_zero_width(item) and not can_match_empty(item):
+                    tail_mandatory_cs = first_charset(item, dotall=d, ignorecase=i)
+                    break
+        if tail_mandatory_cs is None and code == "MULTIPLE_UNBOUNDED_WILDCARDS" and isinstance(target_node, SequenceNode):
+            for item in reversed(target_node.items):
+                if _is_zero_width(item) or _is_wildcard_quantifier(item):
+                    continue
+                if not can_match_empty(item):
+                    tail_mandatory_cs = first_charset(item, dotall=f_dotall, ignorecase=f_ignorecase)
+                    break
+        if tail_mandatory_cs is not None and not tail_mandatory_cs.is_empty():
+            suffix = _sample_nonmatching_char(tail_mandatory_cs)
+        elif code == "QUANTIFIED_BACKREFERENCE" and isinstance(target_node, Quantifier):
+            refs = _node_contains_backref(target_node.child)
+            ref_cs: CharSet | None = None
+            if refs:
+                ref = refs[0]
+                grp_idx = (
+                    parsed.named_groups.get(ref.target_group)
+                    if isinstance(ref.target_group, str)
+                    else ref.target_group
+                )
+                grp_node = parsed.group_nodes.get(grp_idx) if grp_idx is not None else None
+                if grp_node is not None:
+                    ref_cs = all_charset(grp_node.body, dotall=f_dotall, ignorecase=f_ignorecase)
+            suffix = _sample_nonmatching_char(ref_cs) if (ref_cs is not None and not ref_cs.is_empty()) else "!"
+        else:
+            suffix = _sample_nonmatching_char(
+                all_charset(target_node, dotall=f_dotall, ignorecase=f_ignorecase)
+            )
+
+    # 4. Concrete static description
+    if code == "NESTED_QUANTIFIER":
+        description = (
+            f"Repeating {pump!r} (e.g. 25+ times) followed by non-matching suffix {suffix!r} "
+            f"forces {complexity} backtracking partitions across nested quantifier {excerpt!r}."
+        )
+    elif code == "OVERLAPPING_ALTERNATION":
+        description = (
+            f"Repeating {pump!r} followed by non-matching suffix {suffix!r} forces {complexity} "
+            f"branch-partition backtracking inside overlapping alternation {excerpt!r}."
+        )
+    elif code == "ADJACENT_AMBIGUOUS_QUANTIFIERS":
+        description = (
+            f"Long runs of overlapping token {pump!r} followed by failing suffix {suffix!r} "
+            f"force {complexity} split-point backtracking across adjacent quantifiers {excerpt!r}."
+        )
+    elif code == "QUANTIFIED_BACKREFERENCE":
+        description = (
+            f"Repeated captured text {pump!r} followed by failing suffix {suffix!r} forces "
+            f"{complexity} backtracking over quantified backreference {excerpt!r}."
+        )
+    elif code == "MULTIPLE_UNBOUNDED_WILDCARDS":
+        description = (
+            f"Repeating {pump!r} without satisfying the trailing match forces {complexity} "
+            f"wildcard boundary backtracking across {excerpt!r}."
+        )
+    else:
+        description = (
+            f"Large repetition bound in {excerpt!r} expands NFA/DFA states ({complexity}) and "
+            f"amplifies matching cost on repeated {pump!r} inputs followed by {suffix!r}."
+        )
+
+    return {
+        "prefix": prefix,
+        "pump": pump,
+        "suffix": suffix,
+        "finding_code": code,
+        "complexity": complexity,
+        "description": description,
+    }
+
+
+def _collect_ast_features(root: ASTNode) -> set[str]:
+    """Collect structural regex feature tags used for cross-dialect compatibility checks."""
+    features: set[str] = set()
+
+    def walk(node: ASTNode) -> None:
+        if isinstance(node, Alternation):
+            features.add("alternation")
+            for branch in node.branches:
+                walk(branch)
+        elif isinstance(node, SequenceNode):
+            for item in node.items:
+                walk(item)
+        elif isinstance(node, Group):
+            if node.kind == "capturing":
+                features.add("capturing_groups")
+            elif node.kind == "non_capturing":
+                features.add("non_capturing_groups")
+            elif node.kind == "named":
+                features.add("python_named_groups")
+            elif node.kind == "named_pcre":
+                features.add("pcre_js_named_groups")
+            elif node.kind in ("lookahead_pos", "lookahead_neg"):
+                features.add("lookahead")
+            elif node.kind in ("lookbehind_pos", "lookbehind_neg"):
+                features.add("lookbehind")
+                if is_variable_length(node.body):
+                    features.add("variable_length_lookbehind")
+            elif node.kind == "atomic":
+                features.add("atomic_groups")
+            elif node.kind == "inline_flags":
+                features.add("scoped_inline_flags")
+            walk(node.body)
+        elif isinstance(node, Quantifier):
+            if node.lazy:
+                features.add("lazy_quantifiers")
+            if node.possessive:
+                features.add("possessive_quantifiers")
+            walk(node.child)
+        elif isinstance(node, CharClass):
+            features.add("char_classes")
+        elif isinstance(node, Dot):
+            features.add("wildcards")
+        elif isinstance(node, Anchor):
+            features.add("anchors")
+            if node.symbol in ("\\A", "\\Z", "\\z"):
+                features.add("string_boundary_escapes")
+            if node.symbol == "\\z":
+                features.add("strict_z_anchor")
+        elif isinstance(node, Escape):
+            if node.kind == "backref":
+                features.add("backreferences")
+                if node.raw.startswith("(?P="):
+                    features.add("python_named_backref")
+            elif node.kind == "shorthand":
+                features.add("shorthand_classes")
+            elif node.kind == "unicode":
+                features.add("unicode_escapes")
+        elif isinstance(node, InlineFlags):
+            features.add("inline_flags")
+        elif isinstance(node, CommentNode):
+            features.add("inline_comments")
+
+    walk(root)
+    return features
+
+
+def _build_dialect_compatibility(
+    pattern: str,
+    features: set[str],
+    *,
+    py_valid: bool,
+    py_error: str | None,
+) -> dict[str, dict[str, Any]]:
+    """Build cross-dialect feature support matrix for Python, JS, PCRE, and RE2/Rust."""
+    py_notes: list[str] = []
+    if not py_valid and py_error:
+        py_notes.append(f"Python re.compile error: {py_error}")
+    if "pcre_js_named_groups" in features:
+        py_notes.append("Python re requires (?P<name>...) rather than (?<name>...).")
+    if "variable_length_lookbehind" in features:
+        py_notes.append("Python stdlib re requires fixed-width lookbehind assertions.")
+    if "atomic_groups" in features or "possessive_quantifiers" in features:
+        py_notes.append("Requires Python 3.11+ (unsupported on Python 3.10 stdlib re).")
+
+    js_notes: list[str] = []
+    js_supported = True
+    if "python_named_groups" in features or "python_named_backref" in features:
+        js_supported = False
+        js_notes.append("JavaScript RegExp uses (?<name>...) and \\k<name>, not (?P<name>...) / (?P=name).")
+    if "string_boundary_escapes" in features:
+        js_supported = False
+        js_notes.append("JavaScript RegExp does not support \\A, \\Z, or \\z anchors.")
+    if "atomic_groups" in features or "possessive_quantifiers" in features:
+        js_supported = False
+        js_notes.append("JavaScript RegExp does not support atomic groups or possessive quantifiers.")
+    if "inline_flags" in features:
+        js_supported = False
+        js_notes.append("JavaScript RegExp uses external /flags rather than global (?i) inline flags.")
+    if "inline_comments" in features:
+        js_supported = False
+        js_notes.append("JavaScript RegExp does not support (?#...) inline comments.")
+
+    pcre_notes: list[str] = []
+    pcre_supported = True
+    if "\x00" in pattern:
+        pcre_notes.append("Contains raw NUL byte; prefer '\\x00' for C-string safety in PCRE/RE2 engines.")
+    if "python_named_groups" in features:
+        pcre_notes.append("Supported by PCRE2; (?<name>...) is the idiomatic PCRE form.")
+    if "variable_length_lookbehind" in features:
+        pcre_notes.append("Variable-length lookbehind is limited in PCRE; use fixed-width branches.")
+
+    re2_notes: list[str] = []
+    re2_supported = True
+    if "\x00" in pattern:
+        re2_notes.append("Contains raw NUL byte; use '\\x00' escape for portability.")
+    if "backreferences" in features:
+        re2_supported = False
+        re2_notes.append("Backreferences are unsupported in linear-time RE2/Rust regex engines.")
+    if "lookahead" in features or "lookbehind" in features:
+        re2_supported = False
+        re2_notes.append("Lookaround assertions are unsupported in linear-time RE2/Rust regex engines.")
+    if "atomic_groups" in features or "possessive_quantifiers" in features:
+        re2_supported = False
+        re2_notes.append(
+            "Atomic groups and possessive quantifiers are unsupported in RE2/Rust (unneeded under DFA execution)."
+        )
+    if "pcre_js_named_groups" in features:
+        re2_notes.append("RE2 uses (?P<name>...); Rust regex supports both (?P<name>...) and (?<name>...).")
+
+    return {
+        "python_re": {
+            "supported": py_valid and ("pcre_js_named_groups" not in features),
+            "notes": py_notes or ["Fully supported by Python stdlib re."],
+        },
+        "js_regexp": {
+            "supported": js_supported,
+            "notes": js_notes or ["Compatible with modern ES2018+ JavaScript RegExp."],
+        },
+        "pcre": {
+            "supported": pcre_supported,
+            "notes": pcre_notes or ["Compatible with PCRE / PCRE2."],
+        },
+        "re2_rust": {
+            "supported": re2_supported,
+            "notes": re2_notes or ["Compatible with linear-time RE2 and Rust regex engines."],
+        },
+    }
+
+
+def _build_audit_dialect_guidance(
+    dialect: str,
+    dialect_compat: dict[str, dict[str, Any]],
+    findings: list[dict[str, Any]],
+    estimated_complexity: str,
+) -> dict[str, Any]:
+    """Assemble target-engine compatibility and backtracking guidance for ``audit_pattern``."""
+    key_map = {
+        "python": "python_re",
+        "javascript": "js_regexp",
+        "pcre": "pcre",
+        "re2": "re2_rust",
+    }
+    entry = dialect_compat[key_map[dialect]]
+    notes = list(entry["notes"])
+    supported = bool(entry["supported"])
+    has_backtracking = any(f["code"] in _BACKTRACKING_FINDING_CODES for f in findings)
+    has_excessive_quant = any(f["code"] == "EXCESSIVE_QUANTIFIER" for f in findings)
+
+    if dialect == "re2":
+        engine = "linear_time_dfa"
+        backtracking_vulnerable = False
+        if has_backtracking:
+            notes.append(
+                "RE2 uses a linear-time Thompson NFA/DFA engine (O(n)) and does not suffer "
+                "catastrophic backtracking on these repetitions, though simplifying the pattern "
+                "remains recommended for portability."
+            )
+        if has_excessive_quant:
+            notes.append(
+                "RE2 expands bounded {m,n} quantifiers into finite-state instructions and may "
+                "reject excessive repeat bounds due to program memory limits."
+            )
+    elif dialect == "javascript":
+        engine = "backtracking"
+        backtracking_vulnerable = has_backtracking
+        if has_backtracking:
+            notes.append(
+                f"JavaScript RegExp uses a backtracking engine without atomic groups or possessive "
+                f"quantifiers; {estimated_complexity} backtracking can stall the single-threaded event loop."
+            )
+        if has_excessive_quant:
+            notes.append(
+                "Large fixed quantifier bounds increase JavaScript RegExp compilation memory and latency."
+            )
+    elif dialect == "pcre":
+        engine = "backtracking"
+        backtracking_vulnerable = has_backtracking
+        if has_backtracking:
+            notes.append(
+                f"PCRE/PCRE2 uses a backtracking engine; {estimated_complexity} patterns can hit "
+                "match_limit/depth_limit errors or spike CPU. Structural rewrites, atomic groups "
+                "(?>...), or possessive quantifiers (*+, ++) mitigate backtracking in PCRE."
+            )
+        if has_excessive_quant:
+            notes.append(
+                "Large quantifier bounds expand PCRE compiled bytecode and memory overhead."
+            )
+    else:
+        engine = "backtracking"
+        backtracking_vulnerable = has_backtracking
+        if has_backtracking:
+            notes.append(
+                f"Python stdlib re uses a backtracking NFA engine; {estimated_complexity} patterns "
+                "can stall execution on adversarial non-matching inputs. Prefer a linear-time rewrite."
+            )
+        if has_excessive_quant:
+            notes.append(
+                "Large quantifier bounds expand Python re NFA bytecode and memory consumption."
+            )
+
+    return {
+        "dialect": dialect,
+        "engine": engine,
+        "supported": supported,
+        "backtracking_vulnerable": backtracking_vulnerable,
+        "notes": notes,
+    }
+
+
 def audit_pattern(
     pattern: str,
     *,
     flags: str = "",
     max_length: int = DEFAULT_MAX_PATTERN_LEN,
+    dialect: str | None = None,
 ) -> dict[str, Any]:
     """Run full static ReDoS & structural risk analysis on ``pattern``."""
+    target_dialect = _normalize_dialect(dialect)
     flag_mask, init_dotall, init_ignorecase, init_verbose = _parse_flag_string(flags)
     parsed = parse_regex(pattern, max_length=max_length, verbose=init_verbose)
     py_valid, py_error = _check_python_compile(pattern, flag_mask)
 
     findings: list[dict[str, Any]] = []
+    finding_records: list[tuple[dict[str, Any], ASTNode | None, bool, bool]] = []
     seen_keys: set[tuple[str, int, int]] = set()
 
     def add_finding(
@@ -1502,6 +2137,8 @@ def audit_pattern(
         message: str,
         node: ASTNode | None = None,
         excerpt: str | None = None,
+        f_dotall: bool = init_dotall,
+        f_ignorecase: bool = init_ignorecase,
     ) -> None:
         span = [node.start, node.end] if node is not None else [0, len(pattern)]
         key = (code, span[0], span[1])
@@ -1509,17 +2146,17 @@ def audit_pattern(
             return
         seen_keys.add(key)
         raw_excerpt = excerpt if excerpt is not None else pattern[span[0] : span[1]]
-        findings.append(
-            {
-                "code": code,
-                "severity": severity,
-                "weight": weight,
-                "complexity": complexity,
-                "span": span,
-                "excerpt": raw_excerpt[:120],
-                "message": message,
-            }
-        )
+        finding_entry = {
+            "code": code,
+            "severity": severity,
+            "weight": weight,
+            "complexity": complexity,
+            "span": span,
+            "excerpt": raw_excerpt[:120],
+            "message": message,
+        }
+        findings.append(finding_entry)
+        finding_records.append((finding_entry, node, f_dotall, f_ignorecase))
 
     def walk(
         node: ASTNode,
@@ -1605,6 +2242,8 @@ def audit_pattern(
                             "backtracking paths on non-matching input."
                         ),
                         node=node,
+                        f_dotall=dotall,
+                        f_ignorecase=ignorecase,
                     )
                 elif (
                     variable_inner
@@ -1623,6 +2262,8 @@ def audit_pattern(
                             "without a disjoint mandatory delimiter, causing catastrophic backtracking."
                         ),
                         node=node,
+                        f_dotall=dotall,
+                        f_ignorecase=ignorecase,
                     )
                 elif (
                     variable_inner
@@ -1649,6 +2290,8 @@ def audit_pattern(
                                 "exponential backtracking."
                             ),
                             node=node,
+                            f_dotall=dotall,
+                            f_ignorecase=ignorecase,
                         )
 
                 # 2. Overlapping alternation inside repetition
@@ -1695,6 +2338,8 @@ def audit_pattern(
                                 "exponentially many ways to partition the same input."
                             ),
                             node=node,
+                            f_dotall=alt_dotall,
+                            f_ignorecase=alt_ignorecase,
                         )
 
                 # 4. Quantified backreference
@@ -1720,6 +2365,8 @@ def audit_pattern(
                             "text and is unsupported in linear-time engines (RE2/Rust)."
                         ),
                         node=node,
+                        f_dotall=dotall,
+                        f_ignorecase=ignorecase,
                     )
 
             walk(
@@ -1780,6 +2427,8 @@ def audit_pattern(
                                     end=item.end,
                                     items=(last_unbounded, item),
                                 ),
+                                f_dotall=cur_dotall,
+                                f_ignorecase=cur_ignorecase,
                             )
                         else:
                             adjacent_chain = 0
@@ -1911,15 +2560,38 @@ def audit_pattern(
         )
 
     risk_level = _risk_level_from_score(risk_score)
+    attack_shape = _synthesize_attack_shape(
+        parsed,
+        finding_records,
+        init_dotall=init_dotall,
+        init_ignorecase=init_ignorecase,
+    )
+    features = _collect_ast_features(parsed.root)
+    dialect_compat = _build_dialect_compatibility(
+        pattern,
+        features,
+        py_valid=py_valid,
+        py_error=py_error,
+    )
+    dialect_guidance = _build_audit_dialect_guidance(
+        target_dialect,
+        dialect_compat,
+        findings,
+        estimated_complexity,
+    )
 
     return {
         "pattern": pattern,
+        "dialect": target_dialect,
         "valid_python_regex": py_valid,
         "python_compile_error": py_error,
         "risk_score": risk_score,
         "risk_level": risk_level,
         "estimated_complexity": estimated_complexity,
         "safe_for_execution": risk_score < SAFE_TEST_RISK_LIMIT and py_valid,
+        "attack_shape": attack_shape,
+        "dialect_compatibility": dialect_guidance,
+        "dialect_notes": dialect_guidance["notes"],
         "findings_count": len(findings),
         "findings": findings,
         "stats": {
@@ -2201,78 +2873,13 @@ def explain_pattern(
 
     walk(parsed.root, depth=0)
 
-    # Cross-dialect compatibility assessment
-    py_notes: list[str] = []
-    if not py_valid and py_error:
-        py_notes.append(f"Python re.compile error: {py_error}")
-    if "pcre_js_named_groups" in features:
-        py_notes.append("Python re requires (?P<name>...) rather than (?<name>...).")
-    if "variable_length_lookbehind" in features:
-        py_notes.append("Python stdlib re requires fixed-width lookbehind assertions.")
-    if "atomic_groups" in features or "possessive_quantifiers" in features:
-        py_notes.append("Requires Python 3.11+ (unsupported on Python 3.10 stdlib re).")
-
-    js_notes: list[str] = []
-    js_supported = True
-    if "python_named_groups" in features or "python_named_backref" in features:
-        js_supported = False
-        js_notes.append("JavaScript RegExp uses (?<name>...) and \\k<name>, not (?P<name>...) / (?P=name).")
-    if "string_boundary_escapes" in features:
-        js_supported = False
-        js_notes.append("JavaScript RegExp does not support \\A, \\Z, or \\z anchors.")
-    if "atomic_groups" in features or "possessive_quantifiers" in features:
-        js_supported = False
-        js_notes.append("JavaScript RegExp does not support atomic groups or possessive quantifiers.")
-    if "inline_flags" in features:
-        js_supported = False
-        js_notes.append("JavaScript RegExp uses external /flags rather than global (?i) inline flags.")
-    if "inline_comments" in features:
-        js_supported = False
-        js_notes.append("JavaScript RegExp does not support (?#...) inline comments.")
-
-    pcre_notes: list[str] = []
-    pcre_supported = True
-    if "\x00" in pattern:
-        pcre_notes.append("Contains raw NUL byte; prefer '\\x00' for C-string safety in PCRE/RE2 engines.")
-    if "python_named_groups" in features:
-        pcre_notes.append("Supported by PCRE2; (?<name>...) is the idiomatic PCRE form.")
-    if "variable_length_lookbehind" in features:
-        pcre_notes.append("Variable-length lookbehind is limited in PCRE; use fixed-width branches.")
-
-    re2_notes: list[str] = []
-    re2_supported = True
-    if "\x00" in pattern:
-        re2_notes.append("Contains raw NUL byte; use '\\x00' escape for portability.")
-    if "backreferences" in features:
-        re2_supported = False
-        re2_notes.append("Backreferences are unsupported in linear-time RE2/Rust regex engines.")
-    if "lookahead" in features or "lookbehind" in features:
-        re2_supported = False
-        re2_notes.append("Lookaround assertions are unsupported in linear-time RE2/Rust regex engines.")
-    if "atomic_groups" in features or "possessive_quantifiers" in features:
-        re2_supported = False
-        re2_notes.append("Atomic groups and possessive quantifiers are unsupported in RE2/Rust (unneeded under DFA execution).")
-    if "pcre_js_named_groups" in features:
-        re2_notes.append("RE2 uses (?P<name>...); Rust regex supports both (?P<name>...) and (?<name>...).")
-
-    dialect_compatibility = {
-        "python_re": {
-            "supported": py_valid and ("pcre_js_named_groups" not in features),
-            "notes": py_notes or ["Fully supported by Python stdlib re."],
-        },
-        "js_regexp": {
-            "supported": js_supported,
-            "notes": js_notes or ["Compatible with modern ES2018+ JavaScript RegExp."],
-        },
-        "pcre": {
-            "supported": pcre_supported,
-            "notes": pcre_notes or ["Compatible with PCRE / PCRE2."],
-        },
-        "re2_rust": {
-            "supported": re2_supported,
-            "notes": re2_notes or ["Compatible with linear-time RE2 and Rust regex engines."],
-        },
-    }
+    # Cross-dialect compatibility assessment (shared with audit_pattern)
+    dialect_compatibility = _build_dialect_compatibility(
+        pattern,
+        features,
+        py_valid=py_valid,
+        py_error=py_error,
+    )
 
     summary_parts = [f"{len(tokens)} AST token(s)"]
     if capture_groups:

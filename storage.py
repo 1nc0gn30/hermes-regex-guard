@@ -341,3 +341,73 @@ def read_recent_audit_events(limit: int = 20) -> list[dict[str, Any]]:
         if isinstance(parsed, dict):
             events.append(parsed)
     return events
+
+
+def summarize_audit_events(limit: int = MAX_AUDIT_ENTRIES) -> dict[str, Any]:
+    """Read bounded ``audit.jsonl`` read-only and compute event counts and risk breakdown.
+
+    Never creates ``plugin-data``, ``regex-guard``, or ``audit.jsonl`` when missing.
+    """
+    bounded_limit = max(1, min(int(limit), MAX_AUDIT_ENTRIES))
+    try:
+        path = get_audit_log_path(create=False)
+        exists = not path.is_symlink() and path.exists()
+    except OSError:
+        exists = False
+
+    events = read_recent_audit_events(limit=bounded_limit) if exists else []
+    risk_levels: dict[str, int] = {
+        "critical": 0,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "safe": 0,
+    }
+    modes: dict[str, int] = {}
+    tools: dict[str, int] = {}
+    findings: dict[str, int] = {}
+    max_risk_score = 0
+    latest_timestamp: str | None = None
+
+    for ev in events:
+        lvl = str(ev.get("risk_level", "")).strip().lower()
+        if lvl in risk_levels:
+            risk_levels[lvl] += 1
+        elif lvl:
+            risk_levels[lvl] = risk_levels.get(lvl, 0) + 1
+
+        raw_score = ev.get("risk_score")
+        if isinstance(raw_score, int) and not isinstance(raw_score, bool) and raw_score > max_risk_score:
+            max_risk_score = raw_score
+
+        mode_val = ev.get("mode")
+        if isinstance(mode_val, str) and mode_val.strip():
+            m_key = mode_val.strip().lower()
+            modes[m_key] = modes.get(m_key, 0) + 1
+
+        tool_val = ev.get("tool_name")
+        if isinstance(tool_val, str) and tool_val.strip():
+            t_key = tool_val.strip()
+            tools[t_key] = tools.get(t_key, 0) + 1
+
+        raw_findings = ev.get("findings")
+        if isinstance(raw_findings, list):
+            for code in raw_findings:
+                if isinstance(code, str) and code.strip():
+                    c_key = code.strip()
+                    findings[c_key] = findings.get(c_key, 0) + 1
+
+        ts = ev.get("timestamp")
+        if isinstance(ts, str) and ts.strip():
+            latest_timestamp = ts.strip()
+
+    return {
+        "exists": exists,
+        "total_events": len(events),
+        "max_risk_score": max_risk_score,
+        "risk_levels": risk_levels,
+        "modes": modes,
+        "tools": dict(sorted(tools.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "findings": dict(sorted(findings.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "latest_timestamp": latest_timestamp,
+    }

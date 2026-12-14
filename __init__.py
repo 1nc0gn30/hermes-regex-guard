@@ -24,6 +24,8 @@ from .schemas import (
 from .storage import append_audit_event, redact_text
 from .tools import TOOLSET_NAME, make_slash_command_handler, make_tool_handlers
 
+__version__ = "1.1.0"
+
 VALID_GUARD_MODES = frozenset({"off", "audit", "approve", "block"})
 DEFAULT_GUARD_MODE = "audit"
 DEFAULT_RISK_THRESHOLD = 80
@@ -289,8 +291,8 @@ def register(ctx: Any) -> None:
         register_cmd(
             "regex-guard",
             cmd_handler,
-            description="Audit, explain, or rewrite regular expressions and inspect Regex Guard status.",
-            args_hint="[audit <pattern> | explain <pattern> | rewrite <pattern> | mode | help]",
+            description="Audit, explain, rewrite, or safely test regular expressions and inspect Regex Guard stats.",
+            args_hint="[audit <pattern> | explain <pattern> | rewrite <pattern> | test <pattern> :: <sample> | stats | mode | help]",
         )
 
     register_skill = getattr(ctx, "register_skill", None)

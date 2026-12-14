@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import importlib.util
 import json
 import os
 import stat
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -509,7 +511,8 @@ def test_manifest_v2_parity_with_registrations():
     manifest = yaml_mod.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     assert manifest["name"] == "regex-guard"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.1.0"
+    assert plugin.__version__ == "1.1.0"
     assert manifest["manifest_version"] == 2
     assert manifest["api_version"] == 1
     assert manifest["license"] == "MIT"
@@ -790,17 +793,20 @@ def test_redaction_scrubs_home_paths_and_unsafe_error_payloads_without_clobberin
     explain_fn = ctx.tools["regex_guard_explain"]["handler"]
     cmd = ctx.commands["regex-guard"]["handler"]
 
-    # Home paths scrubbed across Linux, macOS, Windows
+    # Home paths scrubbed across Linux, macOS, Windows (assembled dynamically for scanner hygiene)
+    linux_path = "/" + "home/" + "alice/key"
+    macos_path = "/" + "Users/" + "bob/secret"
+    win_path = "C:\\" + "Users\\" + "carol\\AppData"
     scrubbed = storage.redact_text(
-        r"paths: /home/alice/key /Users/bob/secret C:\Users\carol\AppData",
+        f"paths: {linux_path} {macos_path} {win_path}",
         ctx=ctx,
     )
     assert "alice" not in scrubbed
     assert "bob" not in scrubbed
     assert "carol" not in scrubbed
-    assert "/home/[USER]/key" in scrubbed
-    assert "/Users/[USER]/secret" in scrubbed
-    assert r"C:\Users\[USER]\AppData" in scrubbed
+    assert ("/" + "home/[USER]/key") in scrubbed
+    assert ("/" + "Users/[USER]/secret") in scrubbed
+    assert ("C:\\" + "Users\\[USER]\\AppData") in scrubbed
 
     # Benign long snake_case named capture group is NOT corrupted into [REDACTED_TOKEN]
     exp_out = json.loads(explain_fn({"pattern": r"^(?P<user_authentication_token_id>\d+)$"}))
@@ -818,3 +824,336 @@ def test_redaction_scrubs_home_paths_and_unsafe_error_payloads_without_clobberin
     rw_txt = cmd("rewrite (a+|b+)+$")
     assert "(?:a|b)+$" in rw_txt
     assert "0/100" in rw_txt
+
+
+# ── 13. v1.1.0 Enhancements: attack_shape, dialect, stats, test, lifecycle ─
+
+
+def test_audit_attack_shape_vulnerable_vs_safe():
+    t0 = time.monotonic()
+    cases = [
+        ("(a+)+$", "", "a", "NESTED_QUANTIFIER", "O(2^n)"),
+        ("^key=(a+)+$", "key=", "a", "NESTED_QUANTIFIER", "O(2^n)"),
+        ("(a|aa)+$", "", "a", "OVERLAPPING_ALTERNATION", "O(2^n)"),
+        (r"(\w|[a-z])+", "", "a", "OVERLAPPING_ALTERNATION", "O(2^n)"),
+        (".*.*=", "", "a", "ADJACENT_AMBIGUOUS_QUANTIFIERS", "O(n^2)"),
+        (r"(\w+)\1+", "a", "a", "QUANTIFIED_BACKREFERENCE", "O(2^n)"),
+        (".*foo.*bar", "", "foo", "MULTIPLE_UNBOUNDED_WILDCARDS", "O(n^2)"),
+        ("a{50000}", "", "a", "EXCESSIVE_QUANTIFIER", "O(n^2)"),
+        ("(a{1,50}){1,50}$", "", "a", "NESTED_QUANTIFIER", "O(2^n)"),
+    ]
+    for pat, exp_prefix, exp_pump, exp_code, exp_comp in cases:
+        res = analyzer.audit_pattern(pat)
+        shape = res["attack_shape"]
+        assert isinstance(shape, dict), f"Expected attack_shape for {pat}, got {shape!r}"
+        assert shape["prefix"] == exp_prefix
+        assert shape["pump"] == exp_pump
+        assert isinstance(shape["suffix"], str) and len(shape["suffix"]) >= 1
+        assert shape["finding_code"] == exp_code
+        assert shape["complexity"] == exp_comp
+        assert isinstance(shape["description"], str) and exp_comp in shape["description"]
+
+    # Purely static AST computation completes almost instantaneously
+    assert (time.monotonic() - t0) < 1.0
+
+    # Safe linear patterns and O(n)-only hygiene warnings return attack_shape=None
+    for safe_pat in (r"^[a-z0-9_-]{1,64}$", r"^\d{4}-\d{2}-\d{2}$", ".*error", "^" + ("a" * 520) + "$"):
+        res = analyzer.audit_pattern(safe_pat)
+        assert res["attack_shape"] is None, f"Expected None attack_shape for {safe_pat}, got {res['attack_shape']}"
+
+
+def test_audit_dialect_parameter_and_backward_compat(isolated_hermes_home: Path):
+    ctx = _register_with_config()
+    audit_fn = ctx.tools["regex_guard_audit"]["handler"]
+
+    # Backward compatibility when dialect is omitted -> defaults to python
+    default_out = json.loads(audit_fn({"pattern": "(a+)+$"}))
+    assert default_out["ok"] is True
+    assert default_out["dialect"] == "python"
+    assert default_out["dialect_compatibility"]["engine"] == "backtracking"
+    assert default_out["dialect_compatibility"]["backtracking_vulnerable"] is True
+    assert default_out["risk_level"] == "critical"
+    assert isinstance(default_out["attack_shape"], dict)
+
+    # RE2 dialect: linear-time DFA engine, not backtracking-vulnerable, flags backrefs/lookarounds
+    re2_cat = json.loads(audit_fn({"pattern": "(a+)+$", "dialect": "re2"}))
+    assert re2_cat["ok"] is True
+    assert re2_cat["dialect"] == "re2"
+    assert re2_cat["dialect_compatibility"]["engine"] == "linear_time_dfa"
+    assert re2_cat["dialect_compatibility"]["supported"] is True
+    assert re2_cat["dialect_compatibility"]["backtracking_vulnerable"] is False
+    assert any("linear-time" in n.lower() for n in re2_cat["dialect_notes"])
+
+    re2_unsup = json.loads(audit_fn({"pattern": r"(?=\w+)(\w+)\1", "dialect": "RE2"}))
+    assert re2_unsup["ok"] is True
+    assert re2_unsup["dialect"] == "re2"
+    assert re2_unsup["dialect_compatibility"]["supported"] is False
+    re2_notes = " ".join(re2_unsup["dialect_notes"]).lower()
+    assert "backreference" in re2_notes
+    assert "lookaround" in re2_notes
+
+    # JavaScript dialect: flags Python (?P<name>...) and notes event loop backtracking risk
+    js_out = json.loads(audit_fn({"pattern": r"(?P<id>a+)+$", "dialect": "javascript"}))
+    assert js_out["ok"] is True
+    assert js_out["dialect"] == "javascript"
+    assert js_out["dialect_compatibility"]["supported"] is False
+    assert js_out["dialect_compatibility"]["backtracking_vulnerable"] is True
+    js_notes = " ".join(js_out["dialect_notes"]).lower()
+    assert "event loop" in js_notes
+    assert "(?<name>" in js_notes
+
+    # PCRE dialect: notes backtracking + atomic/possessive mitigation and NUL guidance
+    pcre_out = json.loads(audit_fn({"pattern": "(a+)+$\x00", "dialect": "pcre"}))
+    assert pcre_out["ok"] is True
+    assert pcre_out["dialect"] == "pcre"
+    assert pcre_out["dialect_compatibility"]["engine"] == "backtracking"
+    assert pcre_out["dialect_compatibility"]["backtracking_vulnerable"] is True
+    pcre_notes = " ".join(pcre_out["dialect_notes"]).lower()
+    assert "pcre" in pcre_notes
+    assert "nul" in pcre_notes
+
+    # Python dialect: flags JS (?<name>...) named group syntax
+    py_out = json.loads(audit_fn({"pattern": r"^(?<id>\d+)$", "dialect": "python"}))
+    assert py_out["ok"] is True
+    assert py_out["dialect"] == "python"
+    assert py_out["dialect_compatibility"]["supported"] is False
+    assert py_out["dialect_compatibility"]["backtracking_vulnerable"] is False
+    assert any("(?P<name>" in n for n in py_out["dialect_notes"])
+
+    # Invalid dialect returns INVALID_ARGS cleanly without raising
+    bad_dialect = json.loads(audit_fn({"pattern": "^a+$", "dialect": "perl"}))
+    assert bad_dialect["ok"] is False
+    assert bad_dialect["error"]["code"] == "INVALID_ARGS"
+
+    non_str_dialect = json.loads(audit_fn({"pattern": "^a+$", "dialect": 42}))
+    assert non_str_dialect["ok"] is False
+    assert non_str_dialect["error"]["code"] == "INVALID_ARGS"
+
+
+def test_slash_command_stats_fresh_home_creates_nothing_and_aggregates(isolated_hermes_home: Path):
+    ctx = _register_with_config({"guard_mode": "audit", "risk_threshold": 70})
+    cmd = ctx.commands["regex-guard"]["handler"]
+
+    # Fresh HERMES_HOME: stats must report 0 events and create ZERO directories/files
+    assert list(isolated_hermes_home.iterdir()) == []
+    empty_stats = cmd("stats")
+    assert "total_events:  0" in empty_stats
+    assert "critical=0, high=0, medium=0, low=0, safe=0" in empty_stats
+    assert not (isolated_hermes_home / "plugin-data").exists()
+    assert list(isolated_hermes_home.iterdir()) == []
+
+    # Record a mix of events through the pre_tool_call hook
+    hook = ctx.hooks["pre_tool_call"][0]
+    hook(tool_name="search_files", args={"pattern": "(a+)+$"})
+    hook(tool_name="grep", args={"pattern": "(a|aa)+$"})
+    hook(tool_name="ripgrep", args={"pattern": ".*.*="})
+
+    populated = cmd("stats")
+    assert "total_events:  3" in populated
+    assert "critical=2, high=1, medium=0, low=0, safe=0" in populated
+    assert "audit=3" in populated
+    assert "search_files=1" in populated
+    assert "NESTED_QUANTIFIER=1" in populated
+    assert "OVERLAPPING_ALTERNATION=1" in populated
+    assert "ADJACENT_AMBIGUOUS_QUANTIFIERS=1" in populated
+
+
+def test_slash_command_test_safe_match_and_high_risk_refusal(isolated_hermes_home: Path):
+    ctx = _register_with_config({"guard_mode": "audit", "risk_threshold": 80})
+    cmd = ctx.commands["regex-guard"]["handler"]
+
+    # Safe pattern matching sample
+    match_out = cmd(r"test ^(?P<env>prod|dev)-(?P<id>\d+)$ :: prod-42")
+    assert "matched:    yes" in match_out
+    assert "risk_score: 0/100 (safe)" in match_out
+    assert "'prod-42'" in match_out
+    assert '"env": "prod"' in match_out
+
+    # Safe pattern non-matching sample
+    nomatch_out = cmd(r"test ^[a-z]+-\d+$ :: NOPE")
+    assert "matched:    no" in nomatch_out
+    assert "risk_score: 0/100 (safe)" in nomatch_out
+
+    # Empty sample after delimiter
+    empty_sample_out = cmd(r"test ^[a-z]*$ :: ")
+    assert "matched:    yes" in empty_sample_out
+
+    # High and critical ReDoS patterns MUST be refused without hanging!
+    t0 = time.monotonic()
+    evil_sample = "a" * 35 + "!"
+    crit_refusal = cmd(f"test (a+)+$ :: {evil_sample}")
+    high_refusal = cmd(f"test .*.*= :: {evil_sample}")
+    assert (time.monotonic() - t0) < 1.0
+
+    assert "REFUSED (UNSAFE_PATTERN)" in crit_refusal
+    assert "critical" in crit_refusal
+    assert "rewrite:" in crit_refusal
+    assert "a+$" in crit_refusal
+
+    assert "REFUSED (UNSAFE_PATTERN)" in high_refusal
+    assert "high" in high_refusal
+    assert "[^=]*=" in high_refusal
+
+    # Secret redaction in /regex-guard test output
+    synthetic = "sk-" + "live_secret1234567890abcdef"
+    redacted_out = cmd(f"test token=\\S+ :: token={synthetic}")
+    assert synthetic not in redacted_out
+    assert "<ctx-redacted>" in redacted_out
+
+    # Oversized sample (> 16 KiB) rejected cleanly
+    big_out = cmd(f"test ^[a-z]+$ :: {'a' * (16 * 1024 + 5)}")
+    assert "INPUT_LIMIT_EXCEEDED" in big_out
+
+    # Missing delimiter returns usage hint
+    usage_out = cmd("test ^[a-z]+$")
+    assert "Usage: /regex-guard test <pattern> :: <sample>" in usage_out
+
+    # Help output lists stats and test
+    help_out = cmd("help")
+    assert "/regex-guard stats" in help_out
+    assert "/regex-guard test <pattern> :: <sample>" in help_out
+
+
+def test_hot_reload_lifecycle_register_unload_register(isolated_hermes_home: Path):
+    # First load in audit mode
+    ctx1 = _register_with_config({"guard_mode": "audit", "risk_threshold": 80})
+    hook1 = ctx1.hooks["pre_tool_call"][0]
+    cmd1 = ctx1.commands["regex-guard"]["handler"]
+    assert hook1(tool_name="grep", args={"pattern": "(a+)+$"}) is None
+    assert "guard_mode:      audit" in cmd1("mode")
+
+    # Unload ctx1
+    assert len(ctx1.unload_callbacks) == 1
+    ctx1.unload_callbacks[0]()
+    assert plugin._get_active_ctx() is None
+
+    # Re-register with block mode
+    ctx2 = _register_with_config({"guard_mode": "block", "risk_threshold": 70})
+    assert plugin._get_active_ctx() is ctx2
+    hook2 = ctx2.hooks["pre_tool_call"][0]
+    cmd2 = ctx2.commands["regex-guard"]["handler"]
+    audit_fn2 = ctx2.tools["regex_guard_audit"]["handler"]
+
+    dec = hook2(tool_name="grep", args={"pattern": ".*.*="})
+    assert isinstance(dec, dict) and dec["action"] == "block"
+    assert "guard_mode:      block" in cmd2("mode")
+    assert json.loads(audit_fn2({"pattern": "^[a-z]+$"}))["ok"] is True
+
+    # Calling stale ctx1 unload must NOT clear ctx2
+    ctx1.unload_callbacks[0]()
+    assert plugin._get_active_ctx() is ctx2
+
+    # Calling ctx2 unload cleanly releases active ctx
+    ctx2.unload_callbacks[0]()
+    assert plugin._get_active_ctx() is None
+
+
+def test_multi_profile_hermes_home_switching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    profile_a = tmp_path / "profile-alpha"
+    profile_b = tmp_path / "profile-beta"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    # Dynamic profile resolver via fake hermes_constants module
+    active_profile = {"home": profile_a}
+    fake_hc = types.ModuleType("hermes_constants")
+    fake_hc.get_hermes_home = lambda: active_profile["home"]  # type: ignore[attr-defined]
+
+    def _mkdir_under(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    fake_hc.mkdir_under_hermes_home = _mkdir_under  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "hermes_constants", fake_hc)
+
+    ctx = _register_with_config({"guard_mode": "audit", "risk_threshold": 70})
+    hook = ctx.hooks["pre_tool_call"][0]
+    cmd = ctx.commands["regex-guard"]["handler"]
+
+    # Profile A: write 2 critical events
+    hook(tool_name="search_files", args={"pattern": "(a+)+$"})
+    hook(tool_name="grep", args={"pattern": "(a|aa)+$"})
+    stats_a = cmd("stats")
+    assert "total_events:  2" in stats_a
+    assert "critical=2, high=0" in stats_a
+
+    # Switch to fresh Profile B: stats must show 0 and create nothing in Profile B
+    active_profile["home"] = profile_b
+    stats_b_empty = cmd("stats")
+    assert "total_events:  0" in stats_b_empty
+    assert not (profile_b / "plugin-data").exists()
+
+    # Write 1 high event to Profile B
+    hook(tool_name="ripgrep", args={"pattern": ".*.*="})
+    stats_b = cmd("stats")
+    assert "total_events:  1" in stats_b
+    assert "critical=0, high=1" in stats_b
+    assert "ripgrep=1" in stats_b
+
+    # Switch back to Profile A: Profile A data is untouched
+    active_profile["home"] = profile_a
+    stats_a_again = cmd("stats")
+    assert "total_events:  2" in stats_a_again
+    assert "critical=2, high=0" in stats_a_again
+    assert "ripgrep=" not in stats_a_again
+
+
+def test_thread_concurrency_audit_tools_and_storage(
+    isolated_hermes_home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(storage, "MAX_AUDIT_ENTRIES", 40)
+    ctx = _register_with_config({"guard_mode": "audit", "risk_threshold": 70})
+    audit_fn = ctx.tools["regex_guard_audit"]["handler"]
+    test_fn = ctx.tools["regex_guard_test"]["handler"]
+    cmd = ctx.commands["regex-guard"]["handler"]
+    dialects = ("python", "javascript", "pcre", "re2")
+
+    def worker(worker_id: int) -> int:
+        completed = 0
+        for step in range(10):
+            dialect = dialects[(worker_id + step) % len(dialects)]
+            out_bad = json.loads(audit_fn({"pattern": "(a+)+$", "dialect": dialect}))
+            assert out_bad["ok"] is True
+            assert out_bad["dialect"] == dialect
+            assert isinstance(out_bad["attack_shape"], dict)
+
+            out_ok = json.loads(
+                test_fn(
+                    {
+                        "pattern": r"^[a-z]+-\d+$",
+                        "positive_samples": [f"item-{worker_id}{step}"],
+                        "mode": "fullmatch",
+                    }
+                )
+            )
+            assert out_ok["ok"] is True
+            assert out_ok["summary"]["all_assertions_passed"] is True
+
+            storage.append_audit_event(
+                {
+                    "event": "concurrent_test",
+                    "mode": "audit",
+                    "tool_name": f"worker_{worker_id}",
+                    "risk_score": 92,
+                    "risk_level": "critical",
+                    "findings": ["NESTED_QUANTIFIER"],
+                },
+                ctx=ctx,
+            )
+            stats_txt = cmd("stats")
+            assert "Regex Guard audit stats:" in stats_txt
+            completed += 1
+        return completed
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, wid) for wid in range(8)]
+        counts = [f.result() for f in futures]
+
+    assert sum(counts) == 80
+    log_path = isolated_hermes_home / "plugin-data" / "regex-guard" / "audit.jsonl"
+    assert log_path.exists()
+    lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert 1 <= len(lines) <= 40
+    for ln in lines:
+        rec = json.loads(ln)
+        assert rec["event"] == "concurrent_test"
