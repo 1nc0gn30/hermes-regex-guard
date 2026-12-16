@@ -5,9 +5,15 @@ Stdlib-only (Python 3.10+): uses zero private stdlib internals and zero third-pa
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import signal
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 DEFAULT_MAX_PATTERN_LEN = 2000
@@ -22,6 +28,22 @@ SAFE_TEST_RISK_LIMIT = 70
 MAX_TEST_INPUT_BYTES = 16 * 1024
 MAX_TEST_SAMPLES = 50
 MAX_MATCHES_PER_SAMPLE = 50
+DEFAULT_TEST_TIMEOUT_MS = 1000
+MIN_TEST_TIMEOUT_MS = 50
+MAX_TEST_TIMEOUT_MS = 5000
+
+_WORKER_PATH = Path(__file__).resolve().parent / "_regex_worker.py"
+_WORKER_ENV_ALLOWLIST: tuple[str, ...] = (
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+)
 
 ALL_ASCII_MASK = (1 << 128) - 1
 
@@ -3286,7 +3308,230 @@ def suggest_rewrites(
     }
 
 
-# ── Safe Bounded Pattern Tester ────────────────────────────────────────────
+# ── Safe Bounded Pattern Tester (Isolated Worker with Hard Timeout) ────────
+
+
+def _minimal_worker_env() -> dict[str, str]:
+    """Build a minimal environment for the regex worker with all host secrets stripped."""
+    env: dict[str, str] = {"PYTHONUTF8": "1"}
+    for key in _WORKER_ENV_ALLOWLIST:
+        val = os.environ.get(key)
+        if val is not None:
+            env[key] = val
+    return env
+
+
+def _terminate_worker_process(proc: subprocess.Popen[bytes]) -> None:
+    """Hard-kill the worker process (and its POSIX process group), reap it, and close pipes."""
+    if proc.poll() is None:
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _run_regex_worker(
+    pattern: str,
+    flag_mask: int,
+    mode: str,
+    samples: list[str],
+    *,
+    max_matches: int = MAX_MATCHES_PER_SAMPLE,
+    timeout_ms: int = DEFAULT_TEST_TIMEOUT_MS,
+) -> dict[str, Any]:
+    """Execute regex matching inside an isolated local Python worker killed on timeout expiry.
+
+    Never executes user-supplied regex matching in the Hermes host process and never
+    falls back to unbounded in-process matching on error or expiry.
+    """
+    if not _WORKER_PATH.is_file():
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": "Isolated regex worker script is missing.",
+            },
+        }
+
+    payload = {
+        "pattern": pattern,
+        "flag_mask": int(flag_mask),
+        "mode": mode,
+        "samples": samples,
+        "max_matches": int(max_matches),
+        "deadline_ms": int(timeout_ms),
+    }
+    payload_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(_WORKER_PATH)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_minimal_worker_env(),
+            close_fds=True,
+            start_new_session=(os.name != "nt"),
+        )
+    except OSError as err:
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": f"Failed to spawn isolated regex worker: {err}",
+            },
+        }
+
+    try:
+        stdout_bytes, stderr_bytes = proc.communicate(
+            input=payload_bytes,
+            timeout=timeout_ms / 1000.0,
+        )
+    except subprocess.TimeoutExpired:
+        _terminate_worker_process(proc)
+        return {
+            "ok": False,
+            "timed_out": True,
+            "error": {
+                "code": "REGEX_TIMEOUT",
+                "message": (
+                    f"Regex execution exceeded hard time limit of {timeout_ms} ms "
+                    "and the isolated worker process was terminated."
+                ),
+            },
+        }
+    except OSError as err:
+        _terminate_worker_process(proc)
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": f"Isolated regex worker communication failed: {err}",
+            },
+        }
+    finally:
+        if proc.poll() is None:
+            _terminate_worker_process(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    if proc.returncode != 0:
+        err_detail = stderr_bytes.decode("utf-8", errors="replace").strip()[:200]
+        msg = f"Isolated regex worker exited with status {proc.returncode}."
+        if err_detail:
+            msg = f"{msg} {err_detail}"
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {"code": "REGEX_WORKER_ERROR", "message": msg},
+        }
+
+    try:
+        decoded = json.loads(stdout_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as err:
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": f"Isolated regex worker returned malformed JSON: {err}",
+            },
+        }
+
+    if not isinstance(decoded, dict):
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": "Isolated regex worker returned an unexpected response type.",
+            },
+        }
+
+    if decoded.get("timed_out") is True:
+        return {
+            "ok": False,
+            "timed_out": True,
+            "error": {
+                "code": "REGEX_TIMEOUT",
+                "message": (
+                    f"Regex execution exceeded hard time limit of {timeout_ms} ms "
+                    "inside the isolated worker."
+                ),
+            },
+        }
+
+    if not decoded.get("ok"):
+        raw_err = decoded.get("error")
+        if isinstance(raw_err, dict) and raw_err.get("code") == "INVALID_REGEX":
+            return {
+                "ok": False,
+                "timed_out": False,
+                "error": {
+                    "code": "INVALID_REGEX",
+                    "message": str(raw_err.get("message", "Invalid Python regex.")),
+                },
+            }
+        err_msg = (
+            str(raw_err.get("message", "Isolated regex worker failed."))
+            if isinstance(raw_err, dict)
+            else "Isolated regex worker failed."
+        )
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {"code": "REGEX_WORKER_ERROR", "message": err_msg},
+        }
+
+    sample_matches = decoded.get("sample_matches")
+    if not isinstance(sample_matches, list) or len(sample_matches) != len(samples):
+        return {
+            "ok": False,
+            "timed_out": False,
+            "error": {
+                "code": "REGEX_WORKER_ERROR",
+                "message": "Isolated regex worker returned an inconsistent match result count.",
+            },
+        }
+
+    return {
+        "ok": True,
+        "timed_out": False,
+        "sample_matches": sample_matches,
+    }
 
 
 def safe_test_pattern(
@@ -3298,15 +3543,43 @@ def safe_test_pattern(
     flags: str = "",
     mode: str = "search",
     max_length: int = DEFAULT_MAX_PATTERN_LEN,
+    timeout_ms: int = DEFAULT_TEST_TIMEOUT_MS,
     redact_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
-    """Execute a safe, bounded regex test suite; refuses patterns with risk_score >= 70."""
+    """Execute a safe, bounded regex test suite inside an isolated worker with a hard timeout.
+
+    Refuses patterns with ``risk_score >= SAFE_TEST_RISK_LIMIT`` and terminates the
+    worker process immediately if matching exceeds ``timeout_ms`` (50-5000 ms).
+    """
     if mode not in ("search", "match", "fullmatch", "findall"):
         return {
             "ok": False,
             "error": {
                 "code": "INVALID_ARGS",
                 "message": f"Unsupported test mode {mode!r}; expected search, match, fullmatch, or findall.",
+            },
+        }
+
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int):
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGS",
+                "message": (
+                    f"Parameter 'timeout_ms' must be an integer between "
+                    f"{MIN_TEST_TIMEOUT_MS} and {MAX_TEST_TIMEOUT_MS}."
+                ),
+            },
+        }
+    if timeout_ms < MIN_TEST_TIMEOUT_MS or timeout_ms > MAX_TEST_TIMEOUT_MS:
+        return {
+            "ok": False,
+            "error": {
+                "code": "INVALID_ARGS",
+                "message": (
+                    f"Parameter 'timeout_ms' ({timeout_ms}) out of range; "
+                    f"expected between {MIN_TEST_TIMEOUT_MS} and {MAX_TEST_TIMEOUT_MS}."
+                ),
             },
         }
 
@@ -3389,46 +3662,114 @@ def safe_test_pattern(
             }
 
     flag_mask, _, _, _ = _parse_flag_string(flags)
-    compiled = re.compile(pattern, flag_mask)
     clean_text = redact_fn if callable(redact_fn) else (lambda s: s)
+
+    if test_cases:
+        worker_res = _run_regex_worker(
+            pattern,
+            flag_mask,
+            mode,
+            [sample_text for sample_text, _ in test_cases],
+            max_matches=MAX_MATCHES_PER_SAMPLE,
+            timeout_ms=timeout_ms,
+        )
+        if not worker_res.get("ok"):
+            raw_err = worker_res.get("error", {})
+            err_code = str(raw_err.get("code", "REGEX_WORKER_ERROR"))
+            err_msg = clean_text(str(raw_err.get("message", "Regex worker failed.")))
+            return {
+                "ok": False,
+                "timed_out": bool(worker_res.get("timed_out", False)),
+                "timeout_ms": timeout_ms,
+                "error": {"code": err_code, "message": err_msg},
+                "pattern": pattern,
+                "flags": flags,
+                "mode": mode,
+                "risk_score": audit["risk_score"],
+                "risk_level": audit["risk_level"],
+            }
+        raw_sample_matches: list[Any] = worker_res["sample_matches"]
+    else:
+        raw_sample_matches = []
 
     results: list[dict[str, Any]] = []
     matched_count = 0
     passed_count = 0
     failed_count = 0
 
-    for idx, (sample_text, expected) in enumerate(test_cases):
+    for idx, ((sample_text, expected), raw_matches) in enumerate(
+        zip(test_cases, raw_sample_matches, strict=True)
+    ):
+        if not isinstance(raw_matches, list):
+            return {
+                "ok": False,
+                "timed_out": False,
+                "timeout_ms": timeout_ms,
+                "error": {
+                    "code": "REGEX_WORKER_ERROR",
+                    "message": "Isolated regex worker returned a malformed match list.",
+                },
+                "pattern": pattern,
+                "flags": flags,
+                "mode": mode,
+                "risk_score": audit["risk_score"],
+                "risk_level": audit["risk_level"],
+            }
+
         matches_payload: list[dict[str, Any]] = []
-        if mode == "findall":
-            for m_idx, match in enumerate(compiled.finditer(sample_text)):
-                if m_idx >= MAX_MATCHES_PER_SAMPLE:
-                    break
-                matches_payload.append(
-                    {
-                        "span": [match.start(), match.end()],
-                        "match": clean_text(match.group(0)),
-                        "groups": [clean_text(g) if g is not None else None for g in match.groups()],
-                        "named_groups": {
-                            k: (clean_text(v) if v is not None else None)
-                            for k, v in match.groupdict().items()
-                        },
-                    }
-                )
-        else:
-            runner = getattr(compiled, mode)
-            match = runner(sample_text)
-            if match is not None:
-                matches_payload.append(
-                    {
-                        "span": [match.start(), match.end()],
-                        "match": clean_text(match.group(0)),
-                        "groups": [clean_text(g) if g is not None else None for g in match.groups()],
-                        "named_groups": {
-                            k: (clean_text(v) if v is not None else None)
-                            for k, v in match.groupdict().items()
-                        },
-                    }
-                )
+        for raw_match in raw_matches[:MAX_MATCHES_PER_SAMPLE]:
+            if not isinstance(raw_match, dict):
+                return {
+                    "ok": False,
+                    "timed_out": False,
+                    "timeout_ms": timeout_ms,
+                    "error": {
+                        "code": "REGEX_WORKER_ERROR",
+                        "message": "Isolated regex worker returned a malformed match entry.",
+                    },
+                    "pattern": pattern,
+                    "flags": flags,
+                    "mode": mode,
+                    "risk_score": audit["risk_score"],
+                    "risk_level": audit["risk_level"],
+                }
+            raw_span = raw_match.get("span")
+            if (
+                not isinstance(raw_span, list)
+                or len(raw_span) != 2
+                or not all(isinstance(v, int) and not isinstance(v, bool) for v in raw_span)
+            ):
+                return {
+                    "ok": False,
+                    "timed_out": False,
+                    "timeout_ms": timeout_ms,
+                    "error": {
+                        "code": "REGEX_WORKER_ERROR",
+                        "message": "Isolated regex worker returned a malformed match span.",
+                    },
+                    "pattern": pattern,
+                    "flags": flags,
+                    "mode": mode,
+                    "risk_score": audit["risk_score"],
+                    "risk_level": audit["risk_level"],
+                }
+            raw_match_text = raw_match.get("match")
+            raw_groups = raw_match.get("groups")
+            raw_named = raw_match.get("named_groups")
+            matches_payload.append(
+                {
+                    "span": [raw_span[0], raw_span[1]],
+                    "match": clean_text(raw_match_text if isinstance(raw_match_text, str) else ""),
+                    "groups": [
+                        clean_text(g) if isinstance(g, str) else None
+                        for g in (raw_groups if isinstance(raw_groups, list) else [])
+                    ],
+                    "named_groups": {
+                        str(k): (clean_text(v) if isinstance(v, str) else None)
+                        for k, v in (raw_named.items() if isinstance(raw_named, dict) else ())
+                    },
+                }
+            )
 
         did_match = len(matches_payload) > 0
         if did_match:
@@ -3458,6 +3799,8 @@ def safe_test_pattern(
         "pattern": pattern,
         "flags": flags,
         "mode": mode,
+        "timeout_ms": timeout_ms,
+        "timed_out": False,
         "risk_score": audit["risk_score"],
         "risk_level": audit["risk_level"],
         "summary": {

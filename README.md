@@ -1,4 +1,4 @@
-# Hermes Regex Guard (`regex-guard`) `v1.1.0`
+# Hermes Regex Guard (`regex-guard`) `v1.2.0`
 
 ![Regex Guard Hermes Plugin Banner](docs/banner.png)
 
@@ -15,7 +15,7 @@ Zero-dependency regex AST structural analyzer, ReDoS catastrophic backtracking d
   - Excessive single or nested fixed quantifiers (`a{50000}`, `(a{1000}){1000}`), unanchored leading/trailing wildcards, excessive length, and deep group nesting
   - Flag-aware AST parsing for `i` (ignorecase), `s` (dotall), and `x` (verbose comments/whitespace), including inline `(?i)` / `(?s)` / `(?x)` flags, while keeping real-world linear regexes (HTML5 email, SemVer, UUID, ISO-8601, URL, IPv4) false-positive free
 - **AST Explainer & Dialect Portability (`regex_guard_explain`)**: Breaks patterns into structured tokens, capture groups, and compatibility checks across Python `re`, JavaScript `RegExp`, PCRE, and linear-time RE2/Rust engines.
-- **Safe Bounded Tester (`regex_guard_test`)**: Evaluates positive, negative, and unlabeled sample inputs (max 50 samples, max 16 KiB per sample) and refuses to execute patterns with `risk_score >= 70`.
+- **Safe Bounded Tester (`regex_guard_test`)**: Evaluates positive, negative, and unlabeled sample inputs (max 50 samples, max 16 KiB per sample) inside an isolated local Python worker process (`python -I -B _regex_worker.py`) with a hard wall-clock timeout (`timeout_ms`, default `1000` ms, range `50`–`5000` ms; worker killed and reaped on expiry) and automatically refuses patterns with `risk_score >= 70`.
 - **Linear-Time Rewrite Advisor (`regex_guard_rewrite`)**: Generates validated safer regex rewrites with measured before/after risk scores.
 - **Search Tool Guard Hook (`pre_tool_call`)**: Inspects `pattern` / `regex` arguments on search tools (`search_files`, `grep`, `ripgrep`, `find_in_files`) in `off`, `audit` (default), `approve`, or `block` mode (automatically skipping `search_files` with `target="files"` glob searches).
 - **In-Session Slash Command**: `/regex-guard [audit <pattern> | explain <pattern> | rewrite <pattern> | test <pattern> :: <sample> | stats | mode | help]`.
@@ -39,7 +39,7 @@ hermes plugins install ./hermes-regex-guard
 | --- | --- |
 | `regex_guard_audit` | Static ReDoS risk audit (`risk_score`, `risk_level`, `estimated_complexity`, static `attack_shape`, optional `dialect` guidance, and `findings`). |
 | `regex_guard_explain` | Token-level AST breakdown, capture groups, and Python/JS/PCRE/RE2 dialect portability. |
-| `regex_guard_test` | Safe bounded matcher against positive/negative/unlabeled samples (refuses `risk_score >= 70`). |
+| `regex_guard_test` | Safe bounded matcher against positive/negative/unlabeled samples in an isolated local worker with a hard `timeout_ms` limit (`50`–`5000` ms, default `1000` ms; refuses `risk_score >= 70`). |
 | `regex_guard_rewrite` | Concrete linear-time rewrite candidates with measured before/after risk scores. |
 
 ### `regex_guard_audit` Parameters
@@ -49,6 +49,18 @@ hermes plugins install ./hermes-regex-guard
 | `pattern` | `string` *(required)* | — | Regular expression pattern to audit statically. |
 | `flags` | `string` | `""` | Optional regex flags (`i`, `m`, `s`, `x`, `a`). |
 | `dialect` | `string` | `"python"` | Optional target engine dialect: `"python"`, `"javascript"`, `"pcre"`, or `"re2"`. Adjusts `dialect_compatibility` (`engine`, `supported`, `backtracking_vulnerable`, `notes`) and `dialect_notes` without executing the pattern. |
+
+### `regex_guard_test` Parameters
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pattern` | `string` *(required)* | — | Regular expression pattern to test (refused if `risk_score >= 70`). |
+| `positive_samples` | `string[]` | `[]` | Sample strings expected to match. |
+| `negative_samples` | `string[]` | `[]` | Sample strings expected not to match. |
+| `samples` | `string[]` | `[]` | Unlabeled sample strings to inspect matches and spans without assertions. |
+| `flags` | `string` | `""` | Optional regex flags (`i`, `m`, `s`, `x`, `a`). |
+| `mode` | `string` | `"search"` | Matching mode: `"search"`, `"match"`, `"fullmatch"`, or `"findall"` (capped at 50 matches per sample). |
+| `timeout_ms` | `integer` | `1000` | Hard wall-clock time limit in milliseconds (`50`–`5000`). Enforced by terminating the isolated local worker process on expiry (`REGEX_TIMEOUT`). |
 
 ## Hook & Slash Command
 
@@ -61,7 +73,7 @@ hermes plugins install ./hermes-regex-guard
   - `/regex-guard audit (a+)+$` — Static ReDoS audit with `risk_score`, complexity, `attack_shape`, and findings.
   - `/regex-guard explain (?P<id>[a-z0-9_-]{1,32})` — AST tokens and Python/JS/PCRE/RE2 dialect portability.
   - `/regex-guard rewrite (a+|b+)+$` — Concrete linear-time rewrite candidates with before/after risk scores.
-  - `/regex-guard test ^[a-z]+-\d+$ :: abc-42` — Audits `<pattern>` first (refusing `high`/`critical` ReDoS risk without executing), then runs a bounded match against `<sample>` if safe.
+  - `/regex-guard test ^[a-z]+-\d+$ :: abc-42` — Audits `<pattern>` first (refusing `high`/`critical` ReDoS risk without executing), then runs a bounded match inside the isolated worker with a hard wall-clock timeout (rendering `REGEX_TIMEOUT` cleanly if exceeded).
   - `/regex-guard stats` — Reads bounded `audit.jsonl` strictly read-only and prints event counts, risk-level breakdown, modes, top tools, and top findings (creates zero directories or files on a fresh `HERMES_HOME`).
   - `/regex-guard mode` — Shows current `guard_mode`, `risk_threshold`, `max_pattern_len`, and recorded audit count (strictly read-only).
   - `/regex-guard help` — Displays usage help.
@@ -157,11 +169,14 @@ All tools return JSON strings (`{"ok": true, ...}` or `{"ok": false, "error": {"
 | `INVALID_FLAGS` | Unknown flag character (allowed: `i`, `m`, `s`, `x`, `a`). |
 | `UNSAFE_PATTERN` | `regex_guard_test` refused execution because `risk_score >= 70`. |
 | `INPUT_LIMIT_EXCEEDED` | More than 50 samples or any sample exceeding 16 KiB. |
+| `REGEX_TIMEOUT` | Pattern matching exceeded `timeout_ms` (`50`–`5000` ms) and the isolated worker process was killed and reaped. |
+| `REGEX_WORKER_ERROR` | Isolated local regex worker failed to start, exited non-zero, or returned malformed output (fails closed; never falls back to unbounded in-process matching). |
 | `INTERNAL_ERROR` | Unexpected runtime failure safely converted to structured JSON. |
 
 ## Disclosures (Hermes Catalog Rule 13)
 
 - **Network access**: None. All parsing, risk scoring, rewriting, and testing run strictly locally offline.
+- **Isolated local worker process (`regex_guard_test` / `/regex-guard test`)**: User-supplied regex matching never executes in the Hermes host process. When `regex_guard_test` or `/regex-guard test` runs a pattern that passes the static risk cutoff (`risk_score < 70`), it spawns a short-lived local Python worker (`python -I -B _regex_worker.py`) with a minimal scrubbed environment (`PATH`, `SYSTEMROOT`, `COMSPEC`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, and `PYTHONUTF8=1`; all host secrets and API keys stripped), `close_fds=True`, and a dedicated POSIX process group (`start_new_session=True`). The worker performs zero network access and zero file I/O, communicates solely via stdin/stdout JSON, and is hard-killed (`SIGKILL` to process group on POSIX / `kill()` on Windows) and reaped cleanly if execution exceeds `timeout_ms` (`50`–`5000` ms, default `1000` ms). Worker failures fail closed (`REGEX_WORKER_ERROR`) and never fall back to unbounded in-process matching.
 - **Hooks registered**: Registers only `pre_tool_call` to inspect regex arguments on search tools (`search_files` in `content` mode, `grep`, `ripgrep`, `find_in_files`, `grep_search`, `rg`, `search_code`, `code_search`). Default `guard_mode` is `"audit"` (non-blocking observation); `"off"` disables inspection completely; `"approve"` escalates high-risk patterns to Hermes's approval gate with scoped `rule_key`; `"block"` refuses high-risk patterns with a rewrite hint.
 - **File system writes & symlink defense**: Writes only bounded, atomically rotated JSONL audit entries (`<= 500` entries / `512 KiB`, owner-only `0o600` permissions) under `<HERMES_HOME>/plugin-data/regex-guard/audit.jsonl` when `guard_mode` is `audit`, `approve`, or `block` and a search-tool pattern meets `risk_threshold` (or triggers a resource-limit evasion error). Refuses symlinks on `plugin-data`, `regex-guard`, and `audit.jsonl` (using `O_NOFOLLOW` + path-containment verification), never creates directories or files on read-only `/regex-guard mode` or `/regex-guard stats`, and never writes into the plugin installation directory.
 - **Credential, secret & path handling**: Never reads `.env`, `auth.json`, or any external credential store or config file. All persisted audit records, tool outputs, error messages, and test excerpts pass through `ctx.redact_text(..., force=True)` (when available) plus built-in ReDoS-safe fallback secret patterns and Linux/macOS/Windows user home-path scrubbing.

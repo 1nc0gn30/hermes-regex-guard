@@ -4,6 +4,18 @@ All notable changes to `hermes-regex-guard` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+- **Isolated regex matching worker with hard wall-clock timeout (`_regex_worker.py`)**: All user-supplied regex matching in `safe_test_pattern` / `regex_guard_test` / `/regex-guard test` (`search`, `match`, `fullmatch`, `findall` / `finditer`) now executes inside a short-lived local isolated Python worker (`python -I -B _regex_worker.py`) with zero file I/O, zero network calls, `close_fds=True`, a dedicated POSIX process group, and a minimal scrubbed environment (all host secrets stripped). On timeout expiry, the parent hard-kills (`SIGKILL` to the process group on POSIX / `kill()` on Windows) and reaps the worker cleanly, returning structured `REGEX_TIMEOUT` (`ok: false`, `timed_out: true`, `timeout_ms`) with zero lingering child processes or FD leaks.
+- **Configurable `timeout_ms` parameter on `regex_guard_test` and `safe_test_pattern`**: Accepts an integer between `50` and `5000` ms (default `1000` ms) and rejects non-integer, boolean, or out-of-range values cleanly with `INVALID_ARGS`.
+- **Fail-closed `REGEX_WORKER_ERROR` handling**: Worker startup failures, non-zero exits, or malformed worker responses fail closed without ever falling back to unbounded in-process matching.
+- **Structured timeout output in `/regex-guard test`**: Renders `REGEX_TIMEOUT` clearly with `timeout_ms`, risk score, and termination details.
+- **Timeout & isolation regression tests**: Added regression coverage proving hard termination of catastrophic (`(a+)+b`) and low-risk-score polynomial (`(a+)(a+)(a+)(a+)(a+)(a+)b`) backtracking patterns in both `findall` and `search` modes well under `1.5s`, verified child process reaping, immediate subsequent responsiveness, worker environment secret scrubbing, fail-closed worker error handling, and `timeout_ms` validation.
+
+### Changed
+- Bumped plugin version to `1.2.0` across `plugin.yaml`, `__init__.py`, `README.md`, `SECURITY.md`, `skills/regex-guard/SKILL.md`, and tests, and updated `README.md` / `SECURITY.md` Rule 11/13 disclosures to document the isolated local worker process.
+
 ## [1.1.0] - 2026-12-14
 
 ### Added

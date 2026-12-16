@@ -8,6 +8,7 @@ from typing import Any
 
 from .analyzer import (
     DEFAULT_MAX_PATTERN_LEN,
+    DEFAULT_TEST_TIMEOUT_MS,
     SAFE_TEST_RISK_LIMIT,
     InvalidDialectError,
     InvalidFlagsError,
@@ -154,6 +155,10 @@ def make_tool_handlers(
                         ctx=ctx,
                     )
 
+            raw_timeout = args.get("timeout_ms", DEFAULT_TEST_TIMEOUT_MS)
+            if raw_timeout is None:
+                raw_timeout = DEFAULT_TEST_TIMEOUT_MS
+
             result = safe_test_pattern(
                 pattern,
                 positive_samples=positive,
@@ -162,6 +167,7 @@ def make_tool_handlers(
                 flags=flags,
                 mode=mode,
                 max_length=max_len,
+                timeout_ms=raw_timeout,
                 redact_fn=lambda text: redact_text(text, ctx=ctx),
             )
             if not result.get("ok"):
@@ -365,9 +371,20 @@ def make_slash_command_handler(
                 )
                 if not test_res.get("ok"):
                     err = test_res.get("error", {})
-                    err_code = redact_text(str(err.get("code", "ERROR")), ctx=ctx)
+                    err_code = str(err.get("code", "ERROR"))
                     err_msg = redact_text(str(err.get("message", "Test failed.")), ctx=ctx)
-                    return f"Regex Test error ({err_code}): {err_msg}"
+                    if err_code == "REGEX_TIMEOUT" or test_res.get("timed_out"):
+                        t_ms = test_res.get("timeout_ms", DEFAULT_TEST_TIMEOUT_MS)
+                        lines = [
+                            f"Regex Test TIMED OUT (REGEX_TIMEOUT): `{safe_pat}`",
+                            f"  timeout_ms: {t_ms} ms (isolated worker terminated)",
+                            f"  risk_score: {test_res.get('risk_score', audit['risk_score'])}/100 "
+                            f"({test_res.get('risk_level', audit['risk_level'])})",
+                            f"  reason:     {err_msg}",
+                        ]
+                        return "\n".join(lines)
+                    safe_code = redact_text(err_code, ctx=ctx)
+                    return f"Regex Test error ({safe_code}): {err_msg}"
 
                 entry = test_res["results"][0]
                 matched = bool(entry["matched"])

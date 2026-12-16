@@ -24,7 +24,7 @@ from .schemas import (
 from .storage import append_audit_event, redact_text
 from .tools import TOOLSET_NAME, make_slash_command_handler, make_tool_handlers
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 VALID_GUARD_MODES = frozenset({"off", "audit", "approve", "block"})
 DEFAULT_GUARD_MODE = "audit"

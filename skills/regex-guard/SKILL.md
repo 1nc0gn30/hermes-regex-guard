@@ -18,7 +18,7 @@ Use the `regex_guard` toolset whenever you author, review, debug, or execute unt
 
 3. **`regex_guard_explain`** — Produce a token-by-token AST breakdown, capture group table, and cross-dialect portability report covering Python `re`, JavaScript `RegExp`, PCRE, and linear-time RE2/Rust engines.
 
-4. **`regex_guard_test`** — Safely test a regex against positive and negative sample strings (capped at 50 samples and 16 KiB per input). Automatically refuses patterns with `risk_score >= 70` to prevent ReDoS hangs.
+4. **`regex_guard_test`** — Safely test a regex against positive and negative sample strings (capped at 50 samples and 16 KiB per input) inside an isolated local Python worker process with a hard wall-clock timeout (`timeout_ms`, default `1000` ms, range `50`–`5000` ms; terminated on expiry with `REGEX_TIMEOUT`). Automatically refuses patterns with `risk_score >= 70` before execution.
 
 ## Recommended Workflow
 

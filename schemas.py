@@ -66,7 +66,9 @@ REGEX_GUARD_TEST_SCHEMA: dict[str, Any] = {
     "name": "regex_guard_test",
     "description": (
         "Safely test a regular expression against positive, negative, or unlabeled sample strings "
-        "(up to 50 samples, 16 KiB per sample). Automatically refuses patterns with ReDoS risk_score >= 70."
+        "(up to 50 samples, 16 KiB per sample) inside an isolated local worker process with a hard "
+        "wall-clock timeout (default 1000 ms, range 50-5000 ms; worker terminated on expiry). "
+        "Automatically refuses patterns with ReDoS risk_score >= 70."
     ),
     "parameters": {
         "type": "object",
@@ -100,6 +102,16 @@ REGEX_GUARD_TEST_SCHEMA: dict[str, Any] = {
                 "enum": ["search", "match", "fullmatch", "findall"],
                 "description": "Matching mode to execute on each sample (default: search).",
                 "default": "search",
+            },
+            "timeout_ms": {
+                "type": "integer",
+                "minimum": 50,
+                "maximum": 5000,
+                "default": 1000,
+                "description": (
+                    "Hard wall-clock execution time limit in milliseconds (50-5000, default: 1000). "
+                    "Enforced by terminating an isolated local worker process on expiry."
+                ),
             },
         },
         "required": ["pattern"],

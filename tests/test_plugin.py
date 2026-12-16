@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import stat
+import subprocess
 import sys
 import time
 import types
@@ -511,8 +512,8 @@ def test_manifest_v2_parity_with_registrations():
     manifest = yaml_mod.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
 
     assert manifest["name"] == "regex-guard"
-    assert manifest["version"] == "1.1.0"
-    assert plugin.__version__ == "1.1.0"
+    assert manifest["version"] == "1.2.0"
+    assert plugin.__version__ == "1.2.0"
     assert manifest["manifest_version"] == 2
     assert manifest["api_version"] == 1
     assert manifest["license"] == "MIT"
@@ -1157,3 +1158,197 @@ def test_thread_concurrency_audit_tools_and_storage(
     for ln in lines:
         rec = json.loads(ln)
         assert rec["event"] == "concurrent_test"
+
+
+# ── 14. v1.2.0 Hard Timeout, Isolated Worker & Regression Tests ───────────
+
+
+def test_timeout_regression_catastrophic_backtracking_findall_and_search(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Catastrophic backtracking must be hard-killed on timeout expiry in findall and search modes."""
+    spawned_pids: list[int] = []
+    real_popen = subprocess.Popen
+
+    def tracking_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        proc = real_popen(*args, **kwargs)
+        spawned_pids.append(proc.pid)
+        return proc
+
+    monkeypatch.setattr(analyzer.subprocess, "Popen", tracking_popen)
+    monkeypatch.setattr(analyzer, "SAFE_TEST_RISK_LIMIT", 101)
+
+    evil_pattern = "(a+)+b"
+    evil_sample = "a" * 35 + "!"
+
+    # 1. Through safe_test_pattern in BOTH findall (finditer) and search modes
+    for mode in ("findall", "search"):
+        t0 = time.monotonic()
+        res = analyzer.safe_test_pattern(
+            evil_pattern,
+            samples=[evil_sample],
+            mode=mode,
+            timeout_ms=150,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert res["ok"] is False
+        assert res["timed_out"] is True
+        assert res["timeout_ms"] == 150
+        assert res["error"]["code"] == "REGEX_TIMEOUT"
+        assert res["pattern"] == evil_pattern
+        assert res["mode"] == mode
+        assert isinstance(res["risk_score"], int)
+        assert res["risk_level"] == "critical"
+        assert elapsed < 1.5, f"safe_test_pattern({mode}) took too long: {elapsed:.3f}s"
+
+    # 2. Directly through _run_regex_worker in BOTH findall and search modes
+    for mode in ("findall", "search"):
+        t0 = time.monotonic()
+        w_res = analyzer._run_regex_worker(
+            evil_pattern,
+            0,
+            mode,
+            [evil_sample],
+            timeout_ms=150,
+        )
+        elapsed = time.monotonic() - t0
+
+        assert w_res["ok"] is False
+        assert w_res["timed_out"] is True
+        assert w_res["error"]["code"] == "REGEX_TIMEOUT"
+        assert elapsed < 1.5, f"_run_regex_worker({mode}) took too long: {elapsed:.3f}s"
+
+    # 3. Verify every spawned worker child was killed and reaped (no lingering process / zombie)
+    assert len(spawned_pids) == 4
+    if os.name == "posix":
+        for pid in spawned_pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    # 4. Immediate subsequent safe test succeeds promptly (Hermes remains responsive)
+    t_after = time.monotonic()
+    followup = analyzer.safe_test_pattern(r"\d+", samples=["id-42"])
+    followup_elapsed = time.monotonic() - t_after
+    assert followup["ok"] is True
+    assert followup["timed_out"] is False
+    assert followup["timeout_ms"] == analyzer.DEFAULT_TEST_TIMEOUT_MS
+    assert followup["results"][0]["matched"] is True
+    assert followup["results"][0]["matches"][0]["match"] == "42"
+    assert followup_elapsed < 1.0
+
+
+def test_timeout_regression_subtle_low_risk_backtracking_and_slash_command(
+    isolated_hermes_home: Path,
+):
+    """A polynomial backtracking pattern scoring below SAFE_TEST_RISK_LIMIT still hits hard timeout."""
+    ctx = _register_with_config({"guard_mode": "audit", "risk_threshold": 80})
+    test_fn = ctx.tools["regex_guard_test"]["handler"]
+    cmd = ctx.commands["regex-guard"]["handler"]
+
+    # 6-way polynomial partition (O(n^6)) slips under static SAFE_TEST_RISK_LIMIT
+    subtle_pattern = "(a+)(a+)(a+)(a+)(a+)(a+)b"
+    subtle_sample = "a" * 140 + "!"
+    audit = analyzer.audit_pattern(subtle_pattern)
+    assert audit["risk_score"] < analyzer.SAFE_TEST_RISK_LIMIT
+
+    for mode in ("findall", "search"):
+        t0 = time.monotonic()
+        out = json.loads(
+            test_fn(
+                {
+                    "pattern": subtle_pattern,
+                    "samples": [subtle_sample],
+                    "mode": mode,
+                    "timeout_ms": 150,
+                }
+            )
+        )
+        elapsed = time.monotonic() - t0
+        assert out["ok"] is False
+        assert out["timed_out"] is True
+        assert out["timeout_ms"] == 150
+        assert out["error"]["code"] == "REGEX_TIMEOUT"
+        assert elapsed < 1.5
+
+    # /regex-guard test renders REGEX_TIMEOUT cleanly using real default timeout (1000 ms)
+    t_cmd = time.monotonic()
+    cmd_out = cmd(f"test {subtle_pattern} :: {subtle_sample}")
+    cmd_elapsed = time.monotonic() - t_cmd
+    assert "REGEX_TIMEOUT" in cmd_out
+    assert "TIMED OUT" in cmd_out
+    assert "isolated worker terminated" in cmd_out
+    assert cmd_elapsed < 2.5
+
+
+def test_worker_env_scrubbing_strips_host_secrets(monkeypatch: pytest.MonkeyPatch):
+    """Worker environment allowlist must strip arbitrary host secrets/canaries."""
+    monkeypatch.setenv("HERMES_SECRET_CANARY", "canary-val")
+    monkeypatch.setenv("CUSTOM_API_TOKEN_CANARY", "other-secret")
+
+    env = analyzer._minimal_worker_env()
+    assert "HERMES_SECRET_CANARY" not in env
+    assert "CUSTOM_API_TOKEN_CANARY" not in env
+    assert env["PYTHONUTF8"] == "1"
+    allowed = set(analyzer._WORKER_ENV_ALLOWLIST) | {"PYTHONUTF8"}
+    assert set(env.keys()).issubset(allowed)
+
+
+def test_timeout_ms_validation_findall_cap_and_worker_fail_closed(
+    isolated_hermes_home: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ctx = _register_with_config()
+    test_fn = ctx.tools["regex_guard_test"]["handler"]
+
+    # Out-of-range and non-integer timeout_ms rejected cleanly
+    for bad_timeout in (49, 0, -10, 5001, 99999, "150", 150.5, True, False):
+        direct = analyzer.safe_test_pattern(r"\d+", samples=["42"], timeout_ms=bad_timeout)  # type: ignore[arg-type]
+        assert direct["ok"] is False
+        assert direct["error"]["code"] == "INVALID_ARGS"
+
+        via_tool = json.loads(
+            test_fn({"pattern": r"\d+", "samples": ["42"], "timeout_ms": bad_timeout})
+        )
+        assert via_tool["ok"] is False
+        assert via_tool["error"]["code"] == "INVALID_ARGS"
+
+    # Boundary values (50 and 5000) pass validation (never INVALID_ARGS)
+    lo = analyzer.safe_test_pattern(r"\d+", samples=["42"], timeout_ms=50)
+    assert lo["ok"] is True or lo["error"]["code"] == "REGEX_TIMEOUT"
+    hi = analyzer.safe_test_pattern(r"\d+", samples=["42"], timeout_ms=5000)
+    assert hi["ok"] is True
+    assert hi["timeout_ms"] == 5000
+    assert hi["timed_out"] is False
+
+    # findall mode works through worker, caps at MAX_MATCHES_PER_SAMPLE, and supports UTF-8
+    many = analyzer.safe_test_pattern(r"a", samples=["a" * 80], mode="findall")
+    assert many["ok"] is True
+    assert len(many["results"][0]["matches"]) == analyzer.MAX_MATCHES_PER_SAMPLE
+
+    uni = analyzer.safe_test_pattern(r"café-\d+", samples=["order café-99 ready"], mode="search")
+    assert uni["ok"] is True
+    assert uni["results"][0]["matches"][0]["match"] == "café-99"
+
+    # Fail-closed worker error paths never fall back to in-process matching
+    missing_worker = tmp_path / "missing_worker.py"
+    monkeypatch.setattr(analyzer, "_WORKER_PATH", missing_worker)
+    res_missing = analyzer.safe_test_pattern(r"\d+", samples=["42"])
+    assert res_missing["ok"] is False
+    assert res_missing["timed_out"] is False
+    assert res_missing["error"]["code"] == "REGEX_WORKER_ERROR"
+
+    bad_json_worker = tmp_path / "bad_json_worker.py"
+    bad_json_worker.write_text("print('not-json')\n", encoding="utf-8")
+    monkeypatch.setattr(analyzer, "_WORKER_PATH", bad_json_worker)
+    res_bad_json = analyzer.safe_test_pattern(r"\d+", samples=["42"])
+    assert res_bad_json["ok"] is False
+    assert res_bad_json["error"]["code"] == "REGEX_WORKER_ERROR"
+
+    crash_worker = tmp_path / "crash_worker.py"
+    crash_worker.write_text("import sys; sys.stderr.write('boom\\n'); sys.exit(2)\n", encoding="utf-8")
+    monkeypatch.setattr(analyzer, "_WORKER_PATH", crash_worker)
+    res_crash = analyzer.safe_test_pattern(r"\d+", samples=["42"])
+    assert res_crash["ok"] is False
+    assert res_crash["error"]["code"] == "REGEX_WORKER_ERROR"
